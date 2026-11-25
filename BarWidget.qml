@@ -8,15 +8,24 @@ BarWidget {
   id: root
   moduleName: "omarchy-ai-sentinel"
 
-  property var aiData: {
+  Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  property var aiData: ({
     "status": "idle",
     "badge_text": "AI",
     "server_count": 0,
+    "gpu_available": true,
+    "gpu_name": "",
+    "gpu_temp_c": null,
+    "gpu_power_w": null,
     "total_ai_vram_gb": "0 MB",
     "system_vram_gb": "0 GB",
     "gpu_used_gb": "0 GB",
-    "gpu_free_gb": "12.0 GB",
-    "gpu_total_gb": "12.0 GB",
+    "gpu_free_gb": "0 GB",
+    "gpu_total_gb": "0 GB",
     "gpu_used_pct": 0,
     "ai_vram_pct": 0,
     "system_vram_pct": 0,
@@ -26,13 +35,14 @@ BarWidget {
     "fit_recommendation": "Checking VRAM...",
     "presets": [],
     "servers": []
-  }
+  })
 
   readonly property string scriptPath: Qt.resolvedUrl("scripts/ai-sampler.py").toString().replace(/^(qs|file):\/\//, "")
   readonly property string ctlPath: Qt.resolvedUrl("scripts/ai-ctl.py").toString().replace(/^(qs|file):\/\//, "")
 
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
+  readonly property bool showVramInBar: root.setting("showVramInBar", false) === true
 
   property bool refreshQueued: false
   readonly property bool isRefreshing: samplerProcess.running || refreshQueued
@@ -72,7 +82,7 @@ BarWidget {
   ShellIpc {
     target: "omarchy-ai-sentinel"
 
-    function refresh(): void { root.refresh() }
+    function refresh(): void { root.broadcast("refresh") }
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }
@@ -187,18 +197,29 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "🧠"
-    tooltipText: root.aiData.server_count > 0 ? "AI Sentinel: " + root.aiData.badge_text : "AI Sentinel (Idle)"
+    labelText: root.showVramInBar
+      ? (root.aiData.server_count > 0
+        ? root.aiData.total_ai_vram_gb
+        : (root.aiData.gpu_available ? root.aiData.gpu_used_gb : ""))
+      : ""
+    tooltipText: root.aiData.server_count > 0
+      ? strings.t("title", "AI Sentinel") + ": " + root.aiData.badge_text + (root.aiData.gpu_available ? " (" + root.aiData.gpu_used_pct + "%)" : "")
+      : (root.aiData.gpu_available
+        ? strings.t("title", "AI Sentinel") + " (" + strings.t("idle", "Idle") + ") • " + root.aiData.gpu_used_gb + " / " + root.aiData.gpu_total_gb
+        : strings.t("title", "AI Sentinel") + " (" + strings.t("idle", "Idle") + ")")
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) root.toggle()
     }
 
     // Active status dot indicator
     Rectangle {
-      visible: root.aiData.server_count > 0
+      visible: root.aiData.server_count > 0 || root.aiData.is_warning
       width: Style.space(8)
       height: Style.space(8)
       radius: root.getRounding(4)
-      color: root.aiData.is_warning ? Color.red : Color.accent
+      color: root.aiData.is_warning
+        ? Color.urgent
+        : (root.aiData.gpu_used_pct >= 70 ? Color.warning : Color.accent)
       anchors.top: parent.top
       anchors.right: parent.right
       anchors.topMargin: Style.space(4)

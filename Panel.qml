@@ -11,20 +11,29 @@ Panel {
   moduleName: "omarchy-ai-sentinel"
   manageIpc: false
 
+  Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
   property var anchorItem: null
   property var hostWidget: null
   property var parentWidget: null
   readonly property var barIdentity: hostWidget || root
 
-  property var aiData: {
+  property var aiData: ({
     "status": "idle",
     "badge_text": "AI",
     "server_count": 0,
+    "gpu_available": true,
+    "gpu_name": "",
+    "gpu_temp_c": null,
+    "gpu_power_w": null,
     "total_ai_vram_gb": "0 MB",
     "system_vram_gb": "0 GB",
     "gpu_used_gb": "0 GB",
-    "gpu_free_gb": "12.0 GB",
-    "gpu_total_gb": "12.0 GB",
+    "gpu_free_gb": "0 GB",
+    "gpu_total_gb": "0 GB",
     "gpu_used_pct": 0,
     "ai_vram_pct": 0,
     "system_vram_pct": 0,
@@ -34,14 +43,19 @@ Panel {
     "fit_recommendation": "Checking VRAM...",
     "presets": [],
     "servers": []
-  }
+  })
 
   property bool isSamplerRefreshing: false
   property var pendingStops: ({})
   property bool releasingAll: false
   property string launchingPresetId: ""
   property string toastMessage: ""
+  property bool toastIsError: false
   property bool showAddPresetForm: false
+  property var ctlQueue: []
+  property string activeCtlFallback: ""
+  property string activeCtlKind: ""
+  property string activeCtlTarget: ""
 
   readonly property string ctlPath: Qt.resolvedUrl("scripts/ai-ctl.py").toString().replace(/^(qs|file):\/\//, "")
 
@@ -49,16 +63,20 @@ Panel {
     return Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(r)) : Style.space(r)
   }
 
-  function showToast(msg) {
+  function showToast(msg, isError) {
+    root.toastIsError = isError === true
     root.toastMessage = msg
     toastTimer.restart()
   }
 
   Timer {
     id: toastTimer
-    interval: 2600
+    interval: 2800
     repeat: false
-    onTriggered: root.toastMessage = ""
+    onTriggered: {
+      root.toastMessage = ""
+      root.toastIsError = false
+    }
   }
 
   function open() {
@@ -67,6 +85,7 @@ Panel {
   }
 
   function close() {
+    root.showAddPresetForm = false
     root.controller.hide()
   }
 
@@ -100,21 +119,21 @@ Panel {
 
   Timer {
     id: burstTimer1
-    interval: 180
+    interval: 220
     repeat: false
     onTriggered: root.refresh()
   }
 
   Timer {
     id: burstTimer2
-    interval: 500
+    interval: 600
     repeat: false
     onTriggered: root.refresh()
   }
 
   Timer {
     id: burstTimer3
-    interval: 1100
+    interval: 1200
     repeat: false
     onTriggered: {
       root.refresh()
@@ -125,11 +144,87 @@ Panel {
 
   Timer {
     id: burstTimer4
-    interval: 2200
+    interval: 2400
     repeat: false
     onTriggered: {
       root.refresh()
       root.pendingStops = ({})
+    }
+  }
+
+  function enqueueCtl(args, kind, targetKey, fallbackMsg) {
+    var job = {
+      "args": args,
+      "kind": kind || "",
+      "target": targetKey || "",
+      "fallback": fallbackMsg || ""
+    }
+    if (ctlProcess.running) {
+      var q = root.ctlQueue.slice()
+      q.push(job)
+      root.ctlQueue = q
+    } else {
+      runCtlJob(job)
+    }
+  }
+
+  function runCtlJob(job) {
+    root.activeCtlKind = job.kind
+    root.activeCtlTarget = job.target
+    root.activeCtlFallback = job.fallback
+    ctlProcess.command = ["python3", root.ctlPath].concat(job.args)
+    ctlProcess.running = true
+  }
+
+  Process {
+    id: ctlProcess
+    property string stdoutText: ""
+    property string stderrText: ""
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: ctlProcess.stdoutText = text.trim()
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: ctlProcess.stderrText = text.trim()
+    }
+
+    onExited: function(exitCode, exitStatus) {
+      var outLines = ctlProcess.stdoutText ? ctlProcess.stdoutText.split("\n") : []
+      var errLines = ctlProcess.stderrText ? ctlProcess.stderrText.split("\n") : []
+      var msg = outLines.length > 0 ? outLines[outLines.length - 1].trim() : ""
+      if (!msg && errLines.length > 0) msg = errLines[errLines.length - 1].trim()
+      if (!msg) msg = root.activeCtlFallback
+
+      if (exitCode !== 0) {
+        root.showToast(msg || "Action failed", true)
+        if (root.activeCtlKind === "start") root.launchingPresetId = ""
+        if (root.activeCtlKind === "stop-all") root.releasingAll = false
+        if (root.activeCtlKind === "stop" && root.activeCtlTarget) {
+          var p = Object.assign({}, root.pendingStops)
+          delete p[root.activeCtlTarget]
+          root.pendingStops = p
+        }
+      } else {
+        if (msg) root.showToast(msg, false)
+        if (root.activeCtlKind === "add-preset") {
+          root.showAddPresetForm = false
+          presetNameInput.text = ""
+          presetPatternInput.text = ""
+          presetCmdInput.text = ""
+        }
+      }
+
+      ctlProcess.stdoutText = ""
+      ctlProcess.stderrText = ""
+      root.triggerBurstRefresh()
+
+      if (root.ctlQueue.length > 0) {
+        var next = root.ctlQueue[0]
+        root.ctlQueue = root.ctlQueue.slice(1)
+        Qt.callLater(function() { root.runCtlJob(next) })
+      }
     }
   }
 
@@ -138,45 +233,56 @@ Panel {
   }
 
   function stopServer(targetId) {
+    var key = String(targetId)
     var p = Object.assign({}, root.pendingStops)
-    p[String(targetId)] = true
+    p[key] = true
     root.pendingStops = p
 
-    Quickshell.execDetached(["python3", root.ctlPath, "stop", String(targetId)])
-    root.showToast("Stopping " + targetId + "...")
-    root.triggerBurstRefresh()
+    root.showToast(strings.t("stopping", "Stopping...") + " " + key, false)
+    root.enqueueCtl(["stop", key], "stop", key, "Stopped " + key)
   }
 
   function stopAll() {
     root.releasingAll = true
-    Quickshell.execDetached(["python3", root.ctlPath, "stop-all"])
-    root.showToast("Liberating GPU VRAM...")
-    root.triggerBurstRefresh()
+    root.showToast(strings.t("releasingAll", "Liberating VRAM & Stopping All AI..."), false)
+    root.enqueueCtl(["stop-all"], "stop-all", "", "VRAM released")
   }
 
-  function startEngine(engine) {
-    root.launchingPresetId = engine
-    Quickshell.execDetached(["python3", root.ctlPath, "start", engine])
-    root.showToast("Starting " + engine + "...")
-    root.triggerBurstRefresh()
+  function startEngine(preset) {
+    if (!preset) return
+    if (preset.is_active === true) {
+      root.showToast(preset.name + " " + strings.t("alreadyRunning", "is already running"), false)
+      return
+    }
+    root.launchingPresetId = preset.id
+    root.showToast(strings.t("starting", "Starting...") + " " + preset.name, false)
+    root.enqueueCtl(["start", preset.id], "start", preset.id, "Started " + preset.name)
   }
 
   function addPreset(id, name, pattern, cmd) {
-    Quickshell.execDetached(["python3", root.ctlPath, "add-preset", id, name, pattern, cmd])
-    root.showToast("Added preset: " + name)
-    root.showAddPresetForm = false
-    root.triggerBurstRefresh()
+    root.enqueueCtl(["add-preset", id, name, pattern, cmd], "add-preset", id, "Added preset: " + name)
+  }
+
+  function submitAddPreset() {
+    var n = presetNameInput.text.trim()
+    var pat = presetPatternInput.text.trim()
+    var c = presetCmdInput.text.trim()
+    if (!n || !c) {
+      root.showToast(strings.t("fillPresetFields", "Enter a preset name and command"), true)
+      return
+    }
+    var id = n.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+    if (!id) id = "custom-preset"
+    root.addPreset(id, n, pat, c)
+    keyCatcher.forceActiveFocus()
   }
 
   function removePreset(id) {
-    Quickshell.execDetached(["python3", root.ctlPath, "remove-preset", id])
-    root.showToast("Removed preset: " + id)
-    root.triggerBurstRefresh()
+    root.enqueueCtl(["remove-preset", id], "remove-preset", id, "Removed preset: " + id)
   }
 
   function copyToClipboard(url) {
-    Quickshell.execDetached(["python3", root.ctlPath, "copy", url])
-    root.showToast("Copied: " + url)
+    root.enqueueCtl(["copy", url], "copy", url, "Copied: " + url)
   }
 
   KeyboardPanel {
@@ -186,14 +292,27 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(430))
-    contentHeight: panel.fittedContentHeight(mainColumn.implicitHeight, Style.space(700))
+    contentWidth: panel.fittedContentWidth(Style.space(440))
+    contentHeight: panel.fittedContentHeight(mainColumn.implicitHeight, Style.space(720))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      onCloseRequested: root.close()
+      blocked: presetNameInput.activeFocus || presetPatternInput.activeFocus || presetCmdInput.activeFocus
+      onCloseRequested: {
+        if (root.showAddPresetForm) {
+          root.showAddPresetForm = false
+        } else {
+          root.close()
+        }
+      }
       onTabRequested: function(dir) { root.switchPanel(dir) }
+      onTextKey: function(t, modifiers) {
+        if (t === "r" || t === "R") {
+          spinAnim.restart()
+          root.triggerBurstRefresh()
+        }
+      }
 
       Flickable {
         id: scrollArea
@@ -225,14 +344,39 @@ Panel {
             width: parent.width
             height: Style.space(26)
 
-            Text {
+            Row {
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              text: "🧠 AI Sentinel"
-              color: Color.foreground
-              font.family: Style.font.family
-              font.pixelSize: Style.font.subtitle
-              font.bold: true
+              spacing: Style.space(8)
+
+              Text {
+                text: "🧠 " + strings.t("title", "AI Sentinel")
+                color: Color.foreground
+                font.family: Style.font.family
+                font.pixelSize: Style.font.subtitle
+                font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Rectangle {
+                visible: !!root.aiData.gpu_name && root.aiData.gpu_name.length > 0
+                height: Style.space(18)
+                width: gpuNameText.implicitWidth + Style.space(10)
+                radius: root.getRounding(4)
+                color: Util.alpha(Color.foreground, 0.08)
+                border.width: 1
+                border.color: Util.alpha(Color.foreground, 0.14)
+                anchors.verticalCenter: parent.verticalCenter
+
+                Text {
+                  id: gpuNameText
+                  anchors.centerIn: parent
+                  text: root.aiData.gpu_name || ""
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Util.alpha(Color.foreground, 0.78)
+                }
+              }
             }
 
             Row {
@@ -241,55 +385,60 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
 
-              // Spinning 360 refresh button
               PanelActionButton {
                 id: refreshBtn
                 iconText: "↻"
-                tooltipText: "Refresh GPU & AI Status"
+                tooltipText: strings.t("refreshTooltip", "Refresh GPU & AI Status (R)")
                 onClicked: {
                   spinAnim.restart()
                   root.triggerBurstRefresh()
                 }
 
-                RotationAnimation on rotation {
+                NumberAnimation on rotation {
                   id: spinAnim
                   from: 0
                   to: 360
-                  duration: Style.duration(400)
-                  running: root.isSamplerRefreshing
+                  duration: Style.duration(420)
+                  easing.type: Easing.OutCubic
+                  running: false
+                  onStopped: refreshBtn.rotation = 0
                 }
               }
             }
           }
 
-          // ----------------- Optional Toast Banner -----------------
+          // ----------------- Toast Banner -----------------
           Rectangle {
             visible: root.toastMessage.length > 0
             width: parent.width
-            height: Style.space(26)
+            implicitHeight: Math.max(Style.space(26), toastLabel.implicitHeight + Style.space(10))
             radius: root.getRounding(5)
-            color: Util.alpha(Color.accent, 0.20)
+            color: root.toastIsError ? Util.alpha(Color.urgent, 0.22) : Util.alpha(Color.accent, 0.20)
             border.width: 1
-            border.color: Color.accent
+            border.color: root.toastIsError ? Color.urgent : Color.accent
 
             Text {
+              id: toastLabel
               anchors.centerIn: parent
+              width: parent.width - Style.space(16)
+              horizontalAlignment: Text.AlignHCenter
               text: root.toastMessage
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
-              color: Color.accent
+              color: root.toastIsError ? Color.urgent : Color.accent
+              elide: Text.ElideRight
             }
           }
 
           // ----------------- GPU & VRAM Hero Card -----------------
           Rectangle {
             width: parent.width
-            implicitHeight: heroCol.implicitHeight + Style.space(20)
+            implicitHeight: heroCol.implicitHeight + Style.space(22)
             radius: root.getRounding(10)
             color: Util.alpha(Color.foreground, 0.06)
             border.width: 1
-            border.color: root.aiData.is_warning ? "#ef4444" : Util.alpha(Color.foreground, 0.16)
+            border.color: root.aiData.is_warning ? Color.urgent : Util.alpha(Color.foreground, 0.16)
 
             Column {
               id: heroCol
@@ -298,25 +447,26 @@ Panel {
               spacing: Style.space(10)
 
               // Usage & Total Row
-              Row {
+              RowLayout {
                 width: parent.width
+                spacing: Style.space(8)
+
                 Text {
-                  text: "GPU VRAM USAGE"
+                  text: strings.t("gpuVram", "GPU VRAM USAGE")
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: true
                   color: Util.alpha(Color.foreground, 0.70)
-                }
-                Item {
-                  width: Math.max(0, parent.width - (parent.children[0].implicitWidth + parent.children[2].implicitWidth))
-                  height: 1
+                  Layout.fillWidth: true
                 }
                 Text {
-                  text: root.aiData.gpu_used_gb + " / " + root.aiData.gpu_total_gb + " (" + root.aiData.gpu_used_pct + "%)"
+                  text: root.aiData.gpu_available
+                    ? (root.aiData.gpu_used_gb + " / " + root.aiData.gpu_total_gb + " (" + root.aiData.gpu_used_pct + "%)")
+                    : "N/A"
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: true
-                  color: root.aiData.is_warning ? "#f87171" : Color.accent
+                  color: root.aiData.is_warning ? Color.urgent : Color.accent
                 }
               }
 
@@ -332,40 +482,38 @@ Panel {
                 Row {
                   anchors.fill: parent
 
-                  // System / Desktop segment
                   Rectangle {
-                    width: Math.max(0, (vramBarTrack.width * (root.aiData.system_vram_pct / 100.0)))
+                    width: Math.max(0, Math.min(vramBarTrack.width, vramBarTrack.width * (root.aiData.system_vram_pct / 100.0)))
                     height: parent.height
-                    color: Util.alpha(Color.foreground, 0.35)
+                    color: Util.alpha(Color.foreground, 0.36)
                     Behavior on width { NumberAnimation { duration: Style.duration(180) } }
                   }
 
-                  // AI Models segment
                   Rectangle {
-                    width: Math.max(0, (vramBarTrack.width * (root.aiData.ai_vram_pct / 100.0)))
+                    width: Math.max(0, Math.min(vramBarTrack.width, vramBarTrack.width * (root.aiData.ai_vram_pct / 100.0)))
                     height: parent.height
-                    color: root.aiData.is_warning ? "#ef4444" : Color.accent
+                    color: root.aiData.is_warning ? Color.urgent : Color.accent
                     Behavior on width { NumberAnimation { duration: Style.duration(180) } }
                   }
                 }
               }
 
-              // Legend and Headroom Info
+              // Legend Row
               Row {
                 width: parent.width
-                spacing: Style.space(10)
+                spacing: Style.space(12)
 
                 Row {
-                  spacing: Style.space(4)
+                  spacing: Style.space(5)
                   Rectangle {
                     width: Style.space(7)
                     height: Style.space(7)
                     radius: Style.space(3)
-                    color: Color.accent
+                    color: root.aiData.is_warning ? Color.urgent : Color.accent
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
-                    text: "AI: " + (root.aiData.total_ai_vram_gb || "0 MB")
+                    text: strings.t("aiLabel", "AI") + ": " + (root.aiData.total_ai_vram_gb || "0 MB")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     color: Color.foreground
@@ -373,38 +521,87 @@ Panel {
                 }
 
                 Row {
-                  spacing: Style.space(4)
+                  spacing: Style.space(5)
                   Rectangle {
                     width: Style.space(7)
                     height: Style.space(7)
                     radius: Style.space(3)
-                    color: Util.alpha(Color.foreground, 0.40)
+                    color: Util.alpha(Color.foreground, 0.42)
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
-                    text: "System: " + (root.aiData.system_vram_gb || "0 GB")
+                    text: strings.t("systemLabel", "System") + ": " + (root.aiData.system_vram_gb || "0 GB")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.70)
+                    color: Util.alpha(Color.foreground, 0.72)
                   }
                 }
 
                 Row {
-                  spacing: Style.space(4)
+                  spacing: Style.space(5)
                   Rectangle {
                     width: Style.space(7)
                     height: Style.space(7)
                     radius: Style.space(3)
-                    color: "#10b981"
+                    color: Util.alpha(Color.foreground, 0.12)
+                    border.width: 1
+                    border.color: Util.alpha(Color.foreground, 0.42)
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
-                    text: "Free: " + (root.aiData.gpu_free_gb || "0 GB")
+                    text: strings.t("freeLabel", "Free") + ": " + (root.aiData.gpu_free_gb || "0 GB")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
-                    color: "#10b981"
+                    color: Color.foreground
                   }
+                }
+              }
+
+              // GPU Compute / Temp / Power Telemetry Row
+              RowLayout {
+                visible: root.aiData.gpu_available === true
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  text: strings.t("gpuCompute", "Compute") + ": " + (root.aiData.gpu_compute_pct || 0) + "%"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Util.alpha(Color.foreground, 0.75)
+                }
+
+                Rectangle {
+                  id: computeTrack
+                  Layout.fillWidth: true
+                  height: Style.space(4)
+                  radius: Style.space(2)
+                  color: Util.alpha(Color.foreground, 0.10)
+                  clip: true
+
+                  Rectangle {
+                    width: Math.max(0, Math.min(parent.width, parent.width * ((root.aiData.gpu_compute_pct || 0) / 100.0)))
+                    height: parent.height
+                    radius: parent.radius
+                    color: (root.aiData.gpu_compute_pct || 0) >= 85 ? Color.warning : Color.accent
+                    Behavior on width { NumberAnimation { duration: Style.duration(180) } }
+                  }
+                }
+
+                Text {
+                  visible: root.aiData.gpu_temp_c !== null && root.aiData.gpu_temp_c !== undefined
+                  text: root.aiData.gpu_temp_c + "°C"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: (root.aiData.gpu_temp_c >= 80) ? Color.urgent : Util.alpha(Color.foreground, 0.75)
+                }
+
+                Text {
+                  visible: root.aiData.gpu_power_w !== null && root.aiData.gpu_power_w !== undefined
+                  text: root.aiData.gpu_power_w + "W"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Util.alpha(Color.foreground, 0.75)
                 }
               }
 
@@ -417,28 +614,32 @@ Panel {
                 border.width: 1
                 border.color: Util.alpha(Color.foreground, 0.12)
 
-                Row {
+                Text {
                   anchors.centerIn: parent
-                  spacing: Style.space(6)
-                  Text {
-                    text: root.aiData.fit_recommendation || "Computing headroom..."
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                    color: root.aiData.is_warning ? "#f87171" : Color.foreground
-                  }
+                  text: root.aiData.fit_recommendation || "Computing headroom..."
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  color: root.aiData.is_warning ? Color.urgent : Color.foreground
                 }
               }
 
               // Emergency Free All VRAM button
               Rectangle {
                 id: panicBtn
+                readonly property bool hasActive: root.aiData.server_count > 0
                 width: parent.width
                 height: Style.space(34)
                 radius: root.getRounding(6)
-                color: root.releasingAll ? "#991b1b" : (freeArea.containsMouse ? "#dc2626" : Util.alpha("#ef4444", 0.16))
+                color: root.releasingAll
+                  ? Color.urgent
+                  : (freeArea.containsMouse
+                    ? Color.urgent
+                    : (hasActive ? Util.alpha(Color.urgent, 0.22) : Util.alpha(Color.foreground, 0.06)))
                 border.width: 1
-                border.color: "#ef4444"
+                border.color: (hasActive || freeArea.containsMouse || root.releasingAll)
+                  ? Color.urgent
+                  : Util.alpha(Color.foreground, 0.18)
 
                 Row {
                   anchors.centerIn: parent
@@ -446,15 +647,23 @@ Panel {
                   Text {
                     text: root.releasingAll ? "⏳" : "⏹"
                     font.pixelSize: Style.font.caption
-                    color: (freeArea.containsMouse || root.releasingAll) ? "#ffffff" : "#f87171"
+                    color: (freeArea.containsMouse || root.releasingAll)
+                      ? "#ffffff"
+                      : (panicBtn.hasActive ? Color.urgent : Util.alpha(Color.foreground, 0.75))
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
-                    text: root.releasingAll ? "Liberating VRAM & Stopping All AI..." : "Release All VRAM & Stop AI Servers"
+                    text: root.releasingAll
+                      ? strings.t("releasingAll", "Liberating VRAM & Stopping All AI...")
+                      : (panicBtn.hasActive
+                        ? strings.t("freeAll", "Release All VRAM & Stop AI Servers")
+                        : strings.t("freeAllIdle", "Flush AI Cache & Background Services"))
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
-                    color: (freeArea.containsMouse || root.releasingAll) ? "#ffffff" : "#f87171"
+                    color: (freeArea.containsMouse || root.releasingAll)
+                      ? "#ffffff"
+                      : (panicBtn.hasActive ? Color.urgent : Util.alpha(Color.foreground, 0.80))
                     anchors.verticalCenter: parent.verticalCenter
                   }
                 }
@@ -478,7 +687,7 @@ Panel {
             spacing: Style.space(6)
 
             Text {
-              text: "ACTIVE AI SERVERS (" + root.aiData.server_count + ")"
+              text: strings.t("activeServers", "ACTIVE AI SERVERS") + " (" + root.aiData.server_count + ")"
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -501,7 +710,7 @@ Panel {
               anchors.centerIn: parent
               spacing: Style.space(3)
               Text {
-                text: "No AI servers running"
+                text: strings.t("noServers", "No AI servers running")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
@@ -509,7 +718,7 @@ Panel {
                 anchors.horizontalCenter: parent.horizontalCenter
               }
               Text {
-                text: "VRAM is completely clear for games & apps"
+                text: strings.t("vramClear", "VRAM is completely clear for games & apps")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 color: Util.alpha(Color.foreground, 0.65)
@@ -525,7 +734,7 @@ Panel {
               id: serverCard
               readonly property bool isStopping: root.isPendingStop(modelData.target_id || modelData.pid)
               width: mainColumn.width
-              implicitHeight: sCol.implicitHeight + Style.space(20)
+              implicitHeight: sCol.implicitHeight + Style.space(22)
               radius: root.getRounding(8)
               color: isStopping ? Util.alpha(Color.foreground, 0.05) : Util.alpha(Color.accent, 0.10)
               border.width: 1
@@ -550,10 +759,11 @@ Panel {
                     anchors.rightMargin: Style.space(8)
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Style.space(6)
+                    clip: true
 
                     Text {
                       text: "●"
-                      color: serverCard.isStopping ? "#f59e0b" : Color.accent
+                      color: serverCard.isStopping ? Color.warning : Color.accent
                       font.pixelSize: Style.font.caption
                       anchors.verticalCenter: parent.verticalCenter
                     }
@@ -564,7 +774,28 @@ Panel {
                       font.bold: true
                       color: Color.foreground
                       elide: Text.ElideRight
+                      width: Math.min(implicitWidth, parent.width - Style.space(14) - (svcBadge.visible ? svcBadge.width + Style.space(6) : 0))
                       anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Rectangle {
+                      id: svcBadge
+                      visible: !!modelData.service_unit
+                      height: Style.space(16)
+                      width: svcBadgeText.implicitWidth + Style.space(8)
+                      radius: root.getRounding(3)
+                      color: Util.alpha(Color.foreground, 0.10)
+                      border.width: 1
+                      border.color: Util.alpha(Color.foreground, 0.18)
+                      anchors.verticalCenter: parent.verticalCenter
+
+                      Text {
+                        id: svcBadgeText
+                        anchors.centerIn: parent
+                        text: "systemd"
+                        font.family: Style.font.family
+                        font.pixelSize: Math.max(9, Style.font.caption - 2)
+                        color: Util.alpha(Color.foreground, 0.75)
+                      }
                     }
                   }
 
@@ -577,7 +808,7 @@ Panel {
                     // Copy Endpoint button
                     Rectangle {
                       visible: modelData.endpoint_url && modelData.endpoint_url.length > 0
-                      width: Style.space(68)
+                      width: Style.space(62)
                       height: Style.space(24)
                       radius: root.getRounding(4)
                       color: copyArea.containsMouse ? Util.alpha(Color.foreground, 0.22) : Util.alpha(Color.foreground, 0.12)
@@ -593,7 +824,7 @@ Panel {
                           anchors.verticalCenter: parent.verticalCenter
                         }
                         Text {
-                          text: "URL"
+                          text: strings.t("url", "URL")
                           font.family: Style.font.family
                           font.pixelSize: Style.font.caption
                           font.bold: true
@@ -623,7 +854,7 @@ Panel {
 
                       Text {
                         anchors.centerIn: parent
-                        text: "+ Pin"
+                        text: strings.t("pin", "+ Pin")
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -635,21 +866,26 @@ Panel {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: root.addPreset(modelData.comm.toLowerCase(), modelData.name, modelData.comm, modelData.cmd)
+                        onClicked: root.addPreset(
+                          modelData.pin_id || modelData.comm.toLowerCase(),
+                          modelData.pin_name || modelData.name,
+                          modelData.pin_pattern || modelData.comm,
+                          modelData.cmd
+                        )
                       }
                     }
 
                     // Stop Button
                     Rectangle {
                       id: stopBtn
-                      width: serverCard.isStopping ? Style.space(78) : Style.space(56)
+                      width: serverCard.isStopping ? Style.space(82) : Style.space(56)
                       height: Style.space(24)
                       radius: root.getRounding(4)
-                      color: serverCard.isStopping ? "#b45309" : (stopArea.containsMouse ? "#dc2626" : "#ef4444")
+                      color: serverCard.isStopping ? Color.warning : (stopArea.containsMouse ? Qt.darker(Color.urgent, 1.15) : Color.urgent)
 
                       Text {
                         anchors.centerIn: parent
-                        text: serverCard.isStopping ? "Stopping..." : "STOP"
+                        text: serverCard.isStopping ? strings.t("stopping", "Stopping...") : strings.t("stop", "STOP")
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -674,7 +910,7 @@ Panel {
                 // Model info
                 Text {
                   width: parent.width
-                  text: "Model: " + modelData.model
+                  text: strings.t("modelLabel", "Model") + ": " + modelData.model
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   color: Color.foreground
@@ -683,25 +919,32 @@ Panel {
 
                 // Details badge row
                 Row {
-                  spacing: Style.space(14)
+                  spacing: Style.space(12)
                   Text {
-                    text: "VRAM: " + modelData.vram_gb
+                    text: strings.t("vramLabel", "VRAM") + ": " + modelData.vram_gb
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
                     color: Color.accent
                   }
                   Text {
-                    text: "Port: " + modelData.port
+                    visible: modelData.rss_mib > 0
+                    text: strings.t("ramLabel", "RAM") + ": " + modelData.ram_gb
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.70)
+                    color: Util.alpha(Color.foreground, 0.72)
                   }
                   Text {
-                    text: "CPU: " + modelData.cpu_pct + "%"
+                    text: strings.t("portLabel", "Port") + ": " + modelData.port
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.70)
+                    color: Util.alpha(Color.foreground, 0.72)
+                  }
+                  Text {
+                    text: strings.t("cpuLabel", "CPU") + ": " + modelData.cpu_pct + "%"
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    color: Util.alpha(Color.foreground, 0.72)
                   }
                 }
               }
@@ -716,14 +959,13 @@ Panel {
             Text {
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              text: "QUICK START PRESETS"
+              text: strings.t("quickStart", "QUICK START PRESETS")
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
               color: Util.alpha(Color.foreground, 0.65)
             }
 
-            // Inline "+ Add Preset" button
             Rectangle {
               id: addPresetBtn
               anchors.right: parent.right
@@ -738,7 +980,7 @@ Panel {
               Text {
                 id: addPresetText
                 anchors.centerIn: parent
-                text: root.showAddPresetForm ? "✕ Cancel" : "+ Add Preset"
+                text: root.showAddPresetForm ? strings.t("cancel", "✕ Cancel") : strings.t("addPreset", "+ Add Preset")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -750,7 +992,14 @@ Panel {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.showAddPresetForm = !root.showAddPresetForm
+                onClicked: {
+                  root.showAddPresetForm = !root.showAddPresetForm
+                  if (root.showAddPresetForm) {
+                    Qt.callLater(function() { presetNameInput.forceActiveFocus() })
+                  } else {
+                    keyCatcher.forceActiveFocus()
+                  }
+                }
               }
             }
           }
@@ -759,7 +1008,7 @@ Panel {
           Rectangle {
             visible: root.showAddPresetForm
             width: parent.width
-            implicitHeight: formCol.implicitHeight + Style.space(16)
+            implicitHeight: formCol.implicitHeight + Style.space(18)
             radius: root.getRounding(8)
             color: Util.alpha(Color.foreground, 0.07)
             border.width: 1
@@ -772,7 +1021,7 @@ Panel {
               spacing: Style.space(8)
 
               Text {
-                text: "Create Custom AI Preset"
+                text: strings.t("createPreset", "Create Custom AI Preset")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -783,88 +1032,77 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
 
-                Rectangle {
-                  width: (parent.width - Style.space(8)) * 0.45
-                  height: Style.space(30)
-                  radius: root.getRounding(4)
-                  color: Util.alpha(Color.foreground, 0.10)
-                  border.width: 1
-                  border.color: Util.alpha(Color.foreground, 0.20)
-
-                  TextInput {
-                    id: presetNameInput
-                    anchors.fill: parent
-                    anchors.margins: Style.space(6)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    color: Color.foreground
-                    clip: true
-                    Text {
-                      text: "Preset Name (e.g. Qwen)"
-                      visible: !presetNameInput.text && !presetNameInput.activeFocus
-                      color: Util.alpha(Color.foreground, 0.40)
-                      font: presetNameInput.font
-                    }
+                TextField {
+                  id: presetNameInput
+                  width: (parent.width - Style.space(8)) * 0.50
+                  font.pixelSize: Style.font.caption
+                  verticalPadding: Style.space(5)
+                  placeholderText: strings.t("presetNamePlaceholder", "Name (e.g. Qwen 9B)")
+                  KeyNavigation.tab: presetPatternInput
+                  Keys.onEscapePressed: {
+                    root.showAddPresetForm = false
+                    keyCatcher.forceActiveFocus()
                   }
+                  Keys.onReturnPressed: root.submitAddPreset()
+                  Keys.onEnterPressed: root.submitAddPreset()
                 }
 
-                Rectangle {
-                  width: (parent.width - Style.space(8)) * 0.55
-                  height: Style.space(30)
-                  radius: root.getRounding(4)
-                  color: Util.alpha(Color.foreground, 0.10)
-                  border.width: 1
-                  border.color: Util.alpha(Color.foreground, 0.20)
-
-                  TextInput {
-                    id: presetCmdInput
-                    anchors.fill: parent
-                    anchors.margins: Style.space(6)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    color: Color.foreground
-                    clip: true
-                    Text {
-                      text: "Command (e.g. ollama run ...)"
-                      visible: !presetCmdInput.text && !presetCmdInput.activeFocus
-                      color: Util.alpha(Color.foreground, 0.40)
-                      font: presetCmdInput.font
-                    }
+                TextField {
+                  id: presetPatternInput
+                  width: (parent.width - Style.space(8)) * 0.50
+                  font.pixelSize: Style.font.caption
+                  verticalPadding: Style.space(5)
+                  placeholderText: strings.t("presetPatternPlaceholder", "Match pattern (optional)")
+                  KeyNavigation.tab: presetCmdInput
+                  Keys.onEscapePressed: {
+                    root.showAddPresetForm = false
+                    keyCatcher.forceActiveFocus()
                   }
+                  Keys.onReturnPressed: root.submitAddPreset()
+                  Keys.onEnterPressed: root.submitAddPreset()
                 }
+              }
+
+              TextField {
+                id: presetCmdInput
+                width: parent.width
+                font.pixelSize: Style.font.caption
+                verticalPadding: Style.space(5)
+                placeholderText: strings.t("presetCmdPlaceholder", "Command (e.g. llama-server -m ...)")
+                KeyNavigation.tab: presetNameInput
+                Keys.onEscapePressed: {
+                  root.showAddPresetForm = false
+                  keyCatcher.forceActiveFocus()
+                }
+                Keys.onReturnPressed: root.submitAddPreset()
+                Keys.onEnterPressed: root.submitAddPreset()
               }
 
               Row {
                 spacing: Style.space(8)
 
                 Rectangle {
-                  width: Style.space(64)
-                  height: Style.space(24)
+                  width: saveLabel.implicitWidth + Style.space(22)
+                  height: Style.space(26)
                   radius: root.getRounding(4)
-                  color: Color.accent
+                  color: saveArea.containsMouse ? Qt.lighter(Color.accent, 1.1) : Color.accent
 
                   Text {
+                    id: saveLabel
                     anchors.centerIn: parent
-                    text: "Save"
+                    text: strings.t("save", "Save")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
-                    color: "#ffffff"
+                    color: Color.background
                   }
 
                   MouseArea {
+                    id: saveArea
                     anchors.fill: parent
+                    hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      var n = presetNameInput.text.trim()
-                      var c = presetCmdInput.text.trim()
-                      if (n && c) {
-                        var id = n.toLowerCase().replace(/[^a-z0-9]/g, "-")
-                        root.addPreset(id, n, id, c)
-                        presetNameInput.text = ""
-                        presetCmdInput.text = ""
-                      }
-                    }
+                    onClicked: root.submitAddPreset()
                   }
                 }
               }
@@ -902,7 +1140,7 @@ Panel {
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
-                    text: isLaunching ? "Starting..." : modelData.name
+                    text: isLaunching ? strings.t("starting", "Starting...") : modelData.name
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: isOnline || isLaunching
@@ -918,7 +1156,7 @@ Panel {
                   anchors.fill: parent
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: root.startEngine(modelData.id)
+                  onClicked: root.startEngine(modelData)
                 }
 
                 // Delete button for custom pinned presets
@@ -928,7 +1166,7 @@ Panel {
                   width: Style.space(14)
                   height: Style.space(14)
                   radius: root.getRounding(3)
-                  color: delArea.containsMouse ? "#ef4444" : Util.alpha(Color.foreground, 0.25)
+                  color: delArea.containsMouse ? Color.urgent : Util.alpha(Color.foreground, 0.25)
                   anchors.top: parent.top
                   anchors.right: parent.right
                   anchors.topMargin: Style.space(2)

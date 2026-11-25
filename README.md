@@ -32,16 +32,17 @@ Leaving an unmanaged model loaded consumes power, throttles system graphics, and
 ## ✨ Key Features
 
 ### 🔍 Zero-Config Auto-Discovery & Model Introspection
-AI Sentinel runs a sub-30ms non-blocking asynchronous concurrent sampler that continuously inspects active compute processes, networking sockets, local AI APIs, and GPU hardware metrics.
-- **Model Name & Spec Extraction**: Automatically queries Ollama's local API (`/api/ps`) and llama-router (`/health`) or command-line weights flags (`-m`, `--model`) to show the friendly model name, parameter size, and quantization level (e.g. `qwen2.5:3b (3.1B, Q4_K_M)`, `DeepSeek-V4-Pro-Qwen3.5-9B`).
+AI Sentinel runs a non-blocking asynchronous concurrent sampler that continuously inspects active compute processes, networking sockets, local AI APIs, and GPU hardware metrics.
+- **Model Name & Spec Extraction**: Automatically queries Ollama's local API (`/api/ps`), llama-router (`/health`), OpenAI-compatible `/v1/models` endpoints, or command-line flags (`-m`, `--model`, `--hf-repo`, `vllm serve`) to show the friendly model name, parameter size, and quantization level.
 - **Zero-Root Ollama Integration**: Tracks active models running under dedicated system users (`ollama`) and issues clean `keep_alive: 0` API unload commands to instantly liberate VRAM without requiring sudo.
 - **Dynamic Router Support**: Native integration with dynamic LLM proxies and routers (`llama-router`), distinguishing between loaded standby states and active inference sessions.
-- **Universal GPU Fallback**: Catches *any* custom PyTorch, JAX, or CUDA process consuming GPU compute memory while filtering out desktop utilities (browsers, video editors, shell).
+- **Universal GPU Fallback**: Catches *any* custom PyTorch, JAX, or CUDA/ROCm process consuming GPU compute memory while filtering out desktop utilities (browsers, video editors, shell).
 
 ### 📊 Real-Time VRAM & Compute Telemetry
-- **3-Tier VRAM Breakdown**: Distinguishes between VRAM consumed specifically by AI models, VRAM held by desktop/system processes (compositor, browser), and remaining free headroom.
+- **NVIDIA & AMD ROCm Support**: Uses `nvidia-smi` (with multi-GPU aggregation) and automatically falls back to Linux DRM/KFD sysfs telemetry on AMD ROCm GPUs.
+- **3-Tier VRAM Breakdown**: Distinguishes between VRAM consumed specifically by AI models, VRAM held by desktop/system processes (compositor, browser), and remaining free headroom, alongside live **Compute %, Temperature (°C), Power Draw (W)**, and per-server **RAM** usage.
 - **Model Fit Advisor**: Dynamically calculates and displays what parameter sizes comfortably fit into remaining VRAM (e.g. `⚡ Fits up to ~14B (Q4) / ~8B (Q8)`).
-- **Sub-30ms Concurrent Threading**: Parallelizes `nvidia-smi`, `ss`, `ps`, and HTTP health probes into a 6-worker pool for near-instant telemetry.
+- **Concurrent Threading**: Parallelizes GPU queries, `ss`, `ps`, and HTTP health probes into a 6-worker pool for snappy telemetry.
 - **Proactive 85% Warning**: The bar pill dynamically transitions to warning mode when VRAM pressure exceeds safe operating thresholds, preventing unexpected OOM kernel kills.
 
 ### 🛑 One-Click Lifecycle Management & Systemd Integration
@@ -61,6 +62,7 @@ Need to quickly launch a demanding game, render a video timeline in FilmCraft / 
 ### 🎨 Native Omarchy & Quickshell Integration
 Built with pure Qt Quick / QML following the official Omarchy Quattro design language:
 - Harmonizes with active desktop palette, corner radii, and spacing scales.
+- Supports Omarchy localization (`i18n/en.json`, `i18n/pt-BR.json`) and keyboard shortcuts (`R` to refresh, `Esc` to dismiss form/panel).
 - Exposes full **ShellIpc** remote targets (`open`, `close`, `toggle`, `refresh`).
 
 ---
@@ -176,14 +178,17 @@ flowchart TD
 
 ```
 Omarchy-AI-Sentinel/
-├── BarWidget.qml       # Omarchy bar widget, status dot, and background sampler process
-├── Panel.qml           # Floating flyout control panel with VRAM gauge and server list
-├── manifest.json       # Omarchy Plugin Schema v1 manifest
-├── preview.png         # High-resolution screenshot preview
+├── BarWidget.qml           # Omarchy bar widget, status dot, and background sampler process
+├── Panel.qml               # Floating flyout control panel with VRAM gauge and server list
+├── manifest.json           # Omarchy Plugin Schema v1 manifest
+├── preview.png             # High-resolution screenshot preview
+├── i18n/                   # Localization catalogs (en.json, pt-BR.json)
 ├── scripts/
-│   ├── ai-sampler.py   # Asynchronous telemetry & process inspector
-│   └── ai-ctl.py       # Action dispatcher for starting/stopping servers & presets
-└── README.md           # Documentation
+│   ├── ai-sampler.py       # Asynchronous telemetry & process inspector
+│   └── ai-ctl.py           # Action dispatcher for starting/stopping servers & presets
+├── tests/
+│   └── test_ai_sentinel.py # Unit tests for telemetry, presets, and safety checks
+└── README.md               # Documentation
 ```
 
 ---
@@ -197,15 +202,20 @@ User custom presets are persisted in standard JSON format at:
 
 Example configuration:
 ```json
-[
-  {
-    "id": "deepseek-local",
-    "name": "DeepSeek 9B",
-    "pattern": "llama-server",
-    "cmd": "~/.local/bin/llama-server.sh"
-  }
-]
+{
+  "presets": [
+    {
+      "id": "qwen-local",
+      "name": "Qwen 9B",
+      "pattern": "llama-server",
+      "cmd": "~/.local/bin/llama-server.sh"
+    }
+  ]
+}
 ```
+
+Optional bar widget setting in `~/.config/omarchy/shell.json` (`bar` layout entry):
+- `"showVramInBar": true` — displays live AI/GPU VRAM usage next to the bar icon.
 
 ---
 

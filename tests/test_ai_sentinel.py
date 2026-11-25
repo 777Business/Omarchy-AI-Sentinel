@@ -1,0 +1,143 @@
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_module(name, rel_path):
+    path = os.path.join(REPO_ROOT, rel_path)
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ai_sampler = load_module("ai_sampler", "scripts/ai-sampler.py")
+ai_ctl = load_module("ai_ctl", "scripts/ai-ctl.py")
+
+
+class TestAISampler(unittest.TestCase):
+    def test_extract_model_name_variants(self):
+        self.assertEqual(
+            ai_sampler.extract_model_name("llama-server -m /models/Qwen2.5-7B-Q4_K_M.gguf --port 8080"),
+            "Qwen2.5-7B-Q4_K_M",
+        )
+        self.assertEqual(
+            ai_sampler.extract_model_name('llama-server --model="/mnt/my models/DeepSeek-R1.gguf"'),
+            "DeepSeek-R1",
+        )
+        self.assertEqual(
+            ai_sampler.extract_model_name("vllm serve Qwen/Qwen2.5-14B-Instruct --port 8000"),
+            "Qwen/Qwen2.5-14B-Instruct",
+        )
+        self.assertEqual(
+            ai_sampler.extract_model_name("llama-server --hf-repo bartowski/Llama-3.2-3B-GGUF"),
+            "bartowski/Llama-3.2-3B-GGUF",
+        )
+        self.assertEqual(
+            ai_sampler.extract_model_name("python3 llama-router.py", router_status={"backend_active": True, "current_model": "qwen3-8b"}),
+            "qwen3-8b (Loaded)",
+        )
+
+    def test_sanitize_cmd_str_masks_secrets(self):
+        raw = "vllm serve my-model --api-key sk-123456 --hf-token=hf_secret --port 8000"
+        cleaned = ai_sampler.sanitize_cmd_str(raw)
+        self.assertNotIn("sk-123456", cleaned)
+        self.assertNotIn("hf_secret", cleaned)
+        self.assertIn("--api-key '***'", cleaned)
+        self.assertIn("--hf-token=***", cleaned)
+
+    def test_short_pattern_word_boundary_no_false_positives(self):
+        # "dsh" should NOT match unrelated paths or binaries containing "dsh" as substring
+        self.assertFalse(ai_sampler.matches_pattern("dsh", "cloudshell", "/usr/bin/cloudshell --serve", "cloudshell"))
+        self.assertFalse(ai_sampler.matches_pattern("dsh", "oldsh", "/home/user/oldsh", "oldsh"))
+        self.assertTrue(ai_sampler.matches_pattern("dsh", "dsh", "dsh web", "dsh"))
+        self.assertTrue(ai_sampler.matches_pattern("dsh", "node", "node /usr/bin/dsh web", "node"))
+
+    def test_multi_model_ollama_does_not_double_count_pids(self):
+        gpu_apps = {101: 2400, 102: 4800}
+        all_procs = {
+            100: {"pid": 100, "ppid": 1, "cpu": 0.1, "mem": 0.2, "rss_mib": 100, "uptime": "01:00", "user": "ollama", "comm": "ollama", "args": "ollama serve"},
+            101: {"pid": 101, "ppid": 100, "cpu": 1.0, "mem": 2.0, "rss_mib": 500, "uptime": "00:30", "user": "ollama", "comm": "ollama", "args": "/usr/bin/ollama runner --model m1"},
+            102: {"pid": 102, "ppid": 100, "cpu": 2.0, "mem": 4.0, "rss_mib": 900, "uptime": "00:20", "user": "ollama", "comm": "ollama", "args": "/usr/bin/ollama runner --model m2"},
+        }
+        ollama_status = {
+            "models": [
+                {"name": "qwen2.5:3b", "size_vram": 2400 * 1024 * 1024, "details": {"parameter_size": "3.1B", "quantization_level": "Q4_K_M"}},
+                {"name": "llama3.1:8b", "size_vram": 4800 * 1024 * 1024, "details": {"parameter_size": "8.0B", "quantization_level": "Q4_K_M"}},
+            ]
+        }
+        servers = ai_sampler.scan_ai_processes(gpu_apps, {}, all_procs, [], None, ollama_status)
+        self.assertEqual(len(servers), 2)
+        pids = {s["pid"] for s in servers}
+        self.assertEqual(pids, {101, 102})
+        self.assertEqual(sum(s["vram_mib"] for s in servers), 7200)
+
+    def test_custom_presets_supports_list_and_dict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = os.path.join(tmp, "custom_presets.json")
+            with mock.patch.object(ai_sampler, "CUSTOM_PRESETS_FILE", pfile):
+                with open(pfile, "w", encoding="utf-8") as f:
+                    json.dump([{"id": "my-llama", "name": "My Llama", "pattern": "llama-server", "cmd": "llama-server -m test.gguf"}], f)
+                loaded = ai_sampler.load_custom_presets()
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0]["id"], "my-llama")
+
+                with open(pfile, "w", encoding="utf-8") as f:
+                    json.dump({"presets": [{"id": "qwen", "name": "Qwen", "cmd": "ollama run qwen2.5"}]}, f)
+                loaded2 = ai_sampler.load_custom_presets()
+                self.assertEqual(len(loaded2), 1)
+                self.assertEqual(loaded2[0]["pattern"], "qwen")
+
+    def test_child_worker_vram_rollup(self):
+        gpu_apps = {202: 6000}
+        all_procs = {
+            200: {"pid": 200, "ppid": 1, "cpu": 2.0, "mem": 1.0, "rss_mib": 400, "uptime": "05:00", "user": "user", "comm": "vllm", "args": "vllm serve Qwen/Qwen2.5-7B"},
+            202: {"pid": 202, "ppid": 200, "cpu": 15.0, "mem": 5.0, "rss_mib": 1200, "uptime": "04:59", "user": "user", "comm": "VLLM::Worker", "args": "python3 -c compile_worker"},
+        }
+        servers = ai_sampler.scan_ai_processes(gpu_apps, {200: [8000]}, all_procs, [], None, None)
+        self.assertEqual(len(servers), 1)
+        self.assertEqual(servers[0]["pid"], 200)
+        self.assertEqual(servers[0]["vram_mib"], 6000)
+        self.assertEqual(servers[0]["port"], 8000)
+
+
+class TestAICtl(unittest.TestCase):
+    def test_add_and_remove_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = os.path.join(tmp, "custom_presets.json")
+            with mock.patch.object(ai_ctl, "CONFIG_DIR", tmp), mock.patch.object(ai_ctl, "CUSTOM_PRESETS_FILE", pfile):
+                self.assertTrue(ai_ctl.add_preset("qwen-9b", "Qwen 9B", "", "CUDA_VISIBLE_DEVICES=0 llama-server -m model.gguf"))
+                presets = ai_ctl.load_custom_presets()
+                self.assertEqual(len(presets), 1)
+                self.assertEqual(presets[0]["pattern"], "llama-server")
+                self.assertTrue(ai_ctl.remove_preset("qwen-9b"))
+                self.assertEqual(ai_ctl.load_custom_presets(), [])
+                self.assertFalse(ai_ctl.remove_preset("nonexistent"))
+
+    def test_is_safe_to_kill_never_allows_init_or_self(self):
+        self.assertFalse(ai_ctl.is_safe_to_kill(1))
+        self.assertFalse(ai_ctl.is_safe_to_kill(0))
+        self.assertFalse(ai_ctl.is_safe_to_kill(-5))
+        self.assertFalse(ai_ctl.is_safe_to_kill(os.getpid()))
+        self.assertFalse(ai_ctl.is_safe_to_kill(os.getppid()))
+
+    def test_split_env_and_argv(self):
+        env, argv = ai_ctl._split_env_and_argv(["CUDA_VISIBLE_DEVICES=0", "OLLAMA_HOST=127.0.0.1:11434", "ollama", "serve"])
+        self.assertEqual(env, {"CUDA_VISIBLE_DEVICES": "0", "OLLAMA_HOST": "127.0.0.1:11434"})
+        self.assertEqual(argv, ["ollama", "serve"])
+
+    def test_start_engine_missing_binary_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = os.path.join(tmp, "custom_presets.json")
+            with mock.patch.object(ai_ctl, "CONFIG_DIR", tmp), mock.patch.object(ai_ctl, "CUSTOM_PRESETS_FILE", pfile):
+                ai_ctl.add_preset("fake-ai", "Fake AI", "fake-ai", "definitely_not_a_real_binary_xyz123 --serve")
+                self.assertFalse(ai_ctl.start_engine("fake-ai"))
+
+
+if __name__ == "__main__":
+    unittest.main()
