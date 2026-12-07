@@ -3,6 +3,7 @@
   "subtitle": "Local AI & VRAM Manager",
   "idle": "Idle",
   "gpuVram": "GPU VRAM USAGE",
+  "ramUsage": "SYSTEM RAM USAGE",
   "gpuCompute": "Compute",
   "aiLabel": "AI",
   "systemLabel": "System",

@@ -38,9 +38,10 @@ AI Sentinel runs a non-blocking asynchronous concurrent sampler that continuousl
 - **Dynamic Router Support**: Native integration with dynamic LLM proxies and routers (`llama-router`), distinguishing between loaded standby states and active inference sessions.
 - **Universal GPU Fallback**: Catches *any* custom PyTorch, JAX, or CUDA/ROCm process consuming GPU compute memory while filtering out desktop utilities (browsers, video editors, shell).
 
-### 📊 Real-Time VRAM & Compute Telemetry
+### 📊 Real-Time VRAM, RAM & Compute Telemetry
 - **NVIDIA & AMD ROCm Support**: Uses `nvidia-smi` (with multi-GPU aggregation) and automatically falls back to Linux DRM/KFD sysfs telemetry on AMD ROCm GPUs.
 - **3-Tier VRAM Breakdown**: Distinguishes between VRAM consumed specifically by AI models, VRAM held by desktop/system processes (compositor, browser), and remaining free headroom, alongside live **Compute %, Temperature (°C), Power Draw (W)**, and per-server **RAM** usage.
+- **System RAM Bar**: Mirrors the VRAM breakdown directly below it with AI, other-system, and free segments, so you can spot memory pressure even on machines without a supported GPU. The AI segment uses anonymous resident memory (`RssAnon`), which reflects real RAM pressure instead of reclaimable mmapped model files.
 - **Model Fit Advisor**: Dynamically calculates and displays what parameter sizes comfortably fit into remaining VRAM (e.g. `⚡ Fits up to ~14B (Q4) / ~8B (Q8)`).
 - **Concurrent Threading**: Parallelizes GPU queries, `ss`, `ps`, and HTTP health probes into a 6-worker pool for snappy telemetry.
 - **Proactive 85% Warning**: The bar pill dynamically transitions to warning mode when VRAM pressure exceeds safe operating thresholds, preventing unexpected OOM kernel kills.
@@ -60,7 +61,7 @@ Need to quickly launch a demanding game, render a video timeline in FilmCraft / 
 - **Live Active Preset Badges**: Presets dynamically display green `● ACTIVE` indicators when their engines are running.
 - **In-Panel Preset Creator**: Use the inline `+ Add Preset` builder to save custom launcher commands directly from the UI.
 - **GPU and Context Targets**: Store an optional GPU memory budget and context size with each custom profile. Sentinel warns before launching a profile whose budget exceeds reported free VRAM; a second click confirms the override.
-- **Recent Activity & Diagnostics**: Keeps a bounded local history of service actions and health changes. Copy Diagnostics exports GPU, server health, profile state, and recent events without command lines or model paths.
+- **Recent Activity & Diagnostics**: Keeps a bounded local history of service actions and health changes. Copy Diagnostics exports GPU, RAM, server health, profile state, and recent events without command lines or model paths.
 - **1-Click API Copy**: Copy OpenAI-compatible endpoint URLs (`http://localhost:<port>/v1`) directly to your clipboard.
 
 ### 🎨 Native Omarchy & Quickshell Integration
@@ -189,7 +190,8 @@ Omarchy-AI-Sentinel/
 ├── i18n/                   # Localization catalogs (en.json, pt-BR.json)
 ├── scripts/
 │   ├── ai-sampler.py       # Asynchronous telemetry & process inspector
-│   └── ai-ctl.py           # Action dispatcher for starting/stopping servers & presets
+│   ├── ai-ctl.py           # Action dispatcher for starting/stopping servers & presets
+│   └── sentinel_state.py   # Bounded event history and health-transition store
 ├── tests/
 │   └── test_ai_sentinel.py # Unit tests for telemetry, presets, and safety checks
 └── README.md               # Documentation
@@ -236,6 +238,18 @@ omarchy plugin disable omarchy-ai-sentinel
 # Permanently remove
 omarchy plugin remove omarchy-ai-sentinel --yes
 ```
+
+---
+
+## 🧪 Testing
+
+Run the unit suite from the repository root (standard library only, no extra dependencies):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Tests are isolated from your real configuration: the state store is replaced with a no-op and preset/event paths are redirected to temporary directories.
 
 ---
 

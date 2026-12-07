@@ -20,7 +20,24 @@ ai_sampler = load_module("ai_sampler", "scripts/ai-sampler.py")
 ai_ctl = load_module("ai_ctl", "scripts/ai-ctl.py")
 
 
+class _NullState:
+    """No-op state store so unit tests never touch the real user config."""
+
+    def record_health_changes(self, servers):
+        pass
+
+    def recent_events(self, limit=8):
+        return []
+
+
 class TestAISampler(unittest.TestCase):
+    def setUp(self):
+        self._state_patcher = mock.patch.object(ai_sampler, "state_store", return_value=_NullState())
+        self._state_patcher.start()
+
+    def tearDown(self):
+        self._state_patcher.stop()
+
     def test_extract_model_name_variants(self):
         self.assertEqual(
             ai_sampler.extract_model_name("llama-server -m /models/Qwen2.5-7B-Q4_K_M.gguf --port 8080"),
@@ -50,6 +67,52 @@ class TestAISampler(unittest.TestCase):
         self.assertNotIn("hf_secret", cleaned)
         self.assertIn("--api-key '***'", cleaned)
         self.assertIn("--hf-token=***", cleaned)
+
+    def test_sanitize_cmd_str_masks_bearer_and_url_credentials(self):
+        raw = 'curl -H "Authorization: Bearer sk-abcdef123456" https://user:pass@example.com/v1'
+        cleaned = ai_sampler.sanitize_cmd_str(raw)
+        self.assertNotIn("sk-abcdef123456", cleaned)
+        self.assertNotIn("user:pass", cleaned)
+        self.assertIn("Bearer ***", cleaned)
+        self.assertIn("https://***@example.com/v1", cleaned)
+
+    def test_parse_meminfo_and_ram_metrics(self):
+        text = (
+            "MemTotal:       16384000 kB\n"
+            "MemFree:         2000000 kB\n"
+            "MemAvailable:    8192000 kB\n"
+            "Buffers:          100000 kB\n"
+            "Cached:          4000000 kB\n"
+        )
+        total_mib, available_mib = ai_sampler.parse_meminfo(text)
+        self.assertEqual(total_mib, 16000)
+        self.assertEqual(available_mib, 8000)
+
+        metrics = ai_sampler.build_ram_metrics(total_mib, available_mib, 2000)
+        self.assertEqual(metrics["ram_used_mib"], 8000)
+        self.assertEqual(metrics["ai_ram_mib"], 2000)
+        self.assertEqual(metrics["system_ram_mib"], 6000)
+        self.assertEqual(metrics["ram_used_pct"], 50)
+        self.assertEqual(metrics["ai_ram_pct"], 12)
+        self.assertEqual(metrics["system_ram_pct"], 38)
+        self.assertEqual(metrics["free_ram_pct"], 50)
+        self.assertEqual(metrics["ram_used_gb"], "7.8 GB")
+        self.assertFalse(metrics["is_ram_warning"])
+
+    def test_build_ram_metrics_clamps_and_handles_missing_total(self):
+        metrics = ai_sampler.build_ram_metrics(0, 0, 500)
+        self.assertEqual(metrics["ram_total_gb"], "N/A")
+        self.assertEqual(metrics["ram_used_pct"], 0)
+        self.assertEqual(metrics["ai_ram_mib"], 0)
+
+        metrics = ai_sampler.build_ram_metrics(1000, 200, 5000)
+        self.assertEqual(metrics["ai_ram_mib"], 800)
+        self.assertEqual(metrics["system_ram_mib"], 0)
+        self.assertEqual(metrics["ram_used_pct"], 80)
+
+    def test_ram_warning_threshold(self):
+        self.assertFalse(ai_sampler.build_ram_metrics(1000, 120, 0)["is_ram_warning"])
+        self.assertTrue(ai_sampler.build_ram_metrics(1000, 50, 0)["is_ram_warning"])
 
     def test_short_pattern_word_boundary_no_false_positives(self):
         # "dsh" should NOT match unrelated paths or binaries containing "dsh" as substring
@@ -110,14 +173,16 @@ class TestAISampler(unittest.TestCase):
     def test_child_worker_vram_rollup(self):
         gpu_apps = {202: 6000}
         all_procs = {
-            200: {"pid": 200, "ppid": 1, "cpu": 2.0, "mem": 1.0, "rss_mib": 400, "uptime": "05:00", "user": "user", "comm": "vllm", "args": "vllm serve Qwen/Qwen2.5-7B"},
-            202: {"pid": 202, "ppid": 200, "cpu": 15.0, "mem": 5.0, "rss_mib": 1200, "uptime": "04:59", "user": "user", "comm": "VLLM::Worker", "args": "python3 -c compile_worker"},
+            200: {"pid": 200, "ppid": 1, "cpu": 2.0, "mem": 1.0, "rss_mib": 400, "anon_rss_mib": 300, "uptime": "05:00", "user": "user", "comm": "vllm", "args": "vllm serve Qwen/Qwen2.5-7B"},
+            202: {"pid": 202, "ppid": 200, "cpu": 15.0, "mem": 5.0, "rss_mib": 1200, "anon_rss_mib": 700, "uptime": "04:59", "user": "user", "comm": "VLLM::Worker", "args": "python3 -c compile_worker"},
         }
         servers = ai_sampler.scan_ai_processes(gpu_apps, {200: [8000]}, all_procs, [], None, None)
         self.assertEqual(len(servers), 1)
         self.assertEqual(servers[0]["pid"], 200)
         self.assertEqual(servers[0]["vram_mib"], 6000)
         self.assertEqual(servers[0]["port"], 8000)
+        self.assertEqual(servers[0]["rss_mib"], 1600)
+        self.assertEqual(servers[0]["anon_ram_mib"], 1000)
 
     def test_none_pattern_and_service_unit_do_not_crash(self):
         all_procs = {
@@ -129,6 +194,17 @@ class TestAISampler(unittest.TestCase):
 
 
 class TestAICtl(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._events_patcher = mock.patch.object(
+            ai_ctl, "EVENTS_FILE", os.path.join(self._tmp.name, "events.json")
+        )
+        self._events_patcher.start()
+
+    def tearDown(self):
+        self._events_patcher.stop()
+        self._tmp.cleanup()
+
     def test_add_and_remove_preset(self):
         with tempfile.TemporaryDirectory() as tmp:
             pfile = os.path.join(tmp, "custom_presets.json")

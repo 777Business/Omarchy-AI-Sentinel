@@ -41,6 +41,16 @@ Panel {
     "free_vram_pct": 100,
     "gpu_compute_pct": 0,
     "is_warning": false,
+    "ram_total_gb": "0 GB",
+    "ram_used_gb": "0 GB",
+    "ram_free_gb": "0 GB",
+    "total_ai_ram_gb": "0 MB",
+    "system_ram_gb": "0 GB",
+    "ram_used_pct": 0,
+    "ai_ram_pct": 0,
+    "system_ram_pct": 0,
+    "free_ram_pct": 100,
+    "is_ram_warning": false,
     "fit_recommendation": "Checking VRAM...",
     "presets": [],
     "servers": [],
@@ -671,6 +681,114 @@ Panel {
                   }
                   Text {
                     text: strings.t("freeLabel", "Free") + ": " + (root.aiData.gpu_free_gb || "0 GB")
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.foreground
+                  }
+                }
+              }
+
+              // System RAM Bar: mirrors the VRAM breakdown (AI | other system | free)
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  text: strings.t("ramUsage", "SYSTEM RAM USAGE")
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  color: Util.alpha(Commons.Color.foreground, 0.70)
+                  Layout.fillWidth: true
+                }
+                Text {
+                  text: (root.aiData.ram_used_gb || "0 GB") + " / " + (root.aiData.ram_total_gb || "0 GB") + " (" + (root.aiData.ram_used_pct || 0) + "%)"
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  color: root.aiData.is_ram_warning ? Commons.Color.urgent : Commons.Color.accent
+                }
+              }
+
+              Rectangle {
+                id: ramBarTrack
+                width: parent.width
+                height: Style.space(10)
+                radius: root.getRounding(5)
+                color: Util.alpha(Commons.Color.foreground, 0.10)
+                clip: true
+
+                Row {
+                  anchors.fill: parent
+
+                  Rectangle {
+                    width: Math.max(0, Math.min(ramBarTrack.width, ramBarTrack.width * ((root.aiData.system_ram_pct || 0) / 100.0)))
+                    height: parent.height
+                    color: Util.alpha(Commons.Color.foreground, 0.36)
+                    Behavior on width { NumberAnimation { duration: Style.duration(180) } }
+                  }
+
+                  Rectangle {
+                    width: Math.max(0, Math.min(ramBarTrack.width, ramBarTrack.width * ((root.aiData.ai_ram_pct || 0) / 100.0)))
+                    height: parent.height
+                    color: root.aiData.is_ram_warning ? Commons.Color.urgent : Commons.Color.accent
+                    Behavior on width { NumberAnimation { duration: Style.duration(180) } }
+                  }
+                }
+              }
+
+              Row {
+                width: parent.width
+                spacing: Style.space(12)
+
+                Row {
+                  spacing: Style.space(5)
+                  Rectangle {
+                    width: Style.space(7)
+                    height: Style.space(7)
+                    radius: Style.space(3)
+                    color: root.aiData.is_ram_warning ? Commons.Color.urgent : Commons.Color.accent
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Text {
+                    text: strings.t("aiLabel", "AI") + ": " + (root.aiData.total_ai_ram_gb || "0 MB")
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    color: Commons.Color.foreground
+                  }
+                }
+
+                Row {
+                  spacing: Style.space(5)
+                  Rectangle {
+                    width: Style.space(7)
+                    height: Style.space(7)
+                    radius: Style.space(3)
+                    color: Util.alpha(Commons.Color.foreground, 0.42)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Text {
+                    text: strings.t("systemLabel", "System") + ": " + (root.aiData.system_ram_gb || "0 GB")
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    color: Util.alpha(Commons.Color.foreground, 0.72)
+                  }
+                }
+
+                Row {
+                  spacing: Style.space(5)
+                  Rectangle {
+                    width: Style.space(7)
+                    height: Style.space(7)
+                    radius: Style.space(3)
+                    color: Util.alpha(Commons.Color.foreground, 0.12)
+                    border.width: 1
+                    border.color: Util.alpha(Commons.Color.foreground, 0.42)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Text {
+                    text: strings.t("freeLabel", "Free") + ": " + (root.aiData.ram_free_gb || "0 GB")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true

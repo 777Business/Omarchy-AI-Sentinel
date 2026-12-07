@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "omarchy-ai-sentinel",
   "name": "AI Sentinel",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "777Business",
   "license": "MIT",
-  "description": "Local AI & LLM server manager for Omarchy with GPU telemetry, readiness checks, service controls, launch profiles, and diagnostics.",
+  "description": "Local AI & LLM server manager for Omarchy with GPU and system RAM telemetry, readiness checks, service controls, launch profiles, and diagnostics.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "AI Sentinel",
-    "description": "Live AI server status badge and VRAM quick-release manager",
+    "description": "Live AI server status badge with VRAM/RAM telemetry and quick-release manager",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"

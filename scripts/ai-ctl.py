@@ -721,6 +721,7 @@ def build_diagnostics():
     safe = {
         "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "gpu": {k: snapshot.get(k) for k in ("gpu_name", "gpu_vendor", "gpu_total_mib", "gpu_used_mib", "gpu_free_mib", "gpu_compute_pct")},
+        "ram": {k: snapshot.get(k) for k in ("ram_total_mib", "ram_used_mib", "ram_available_mib", "ram_used_pct", "ai_ram_mib")},
         "servers": servers,
         "presets": [{k: p.get(k) for k in ("id", "name", "is_active", "service_state", "gpu_budget_mib", "context_size")} for p in snapshot.get("presets", []) if isinstance(p, dict)],
         "recent_events": snapshot.get("recent_events", []),

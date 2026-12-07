@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 CONFIG_DIR = os.path.expanduser("~/.config/omarchy-ai-sentinel")
 CUSTOM_PRESETS_FILE = os.path.join(CONFIG_DIR, "custom_presets.json")
+RAM_WARNING_PCT = 90
 _STATE_MODULE = None
 
 
@@ -28,6 +29,12 @@ SENSITIVE_FLAGS = {
     "--api-key", "-api-key", "--apikey", "--hf-token", "--token",
     "--bearer-token", "--password", "--secret", "--auth-token"
 }
+
+_SECRET_VALUE_RE = re.compile(
+    r"^(?:sk|hf|ghp|gho|ghs|ghu|github_pat|xox[abprs])[-_][A-Za-z0-9_\-]{8,}$", re.I
+)
+_INLINE_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{6,}")
+_URL_CREDENTIALS_RE = re.compile(r"(?i)(\bhttps?://)[^/\s:@]+:[^/\s@]+@")
 
 
 def load_custom_presets():
@@ -215,6 +222,82 @@ def fetch_gpu_summary():
     return info
 
 
+def parse_meminfo(text):
+    """Return (total_mib, available_mib) from /proc/meminfo style text."""
+    values = {}
+    for line in (text or "").splitlines():
+        key, sep, rest = line.partition(":")
+        if not sep:
+            continue
+        parts = rest.split()
+        if not parts:
+            continue
+        try:
+            values[key.strip()] = int(parts[0])
+        except ValueError:
+            continue
+
+    total_mib = max(0, round(values.get("MemTotal", 0) / 1024))
+    available = values.get("MemAvailable")
+    if available is None:
+        # Older kernels have no MemAvailable: approximate with free + reclaimable cache.
+        available = values.get("MemFree", 0) + values.get("Buffers", 0) + values.get("Cached", 0)
+    available_mib = max(0, min(round(available / 1024), total_mib))
+    return total_mib, available_mib
+
+
+def fetch_ram_summary():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+            total_mib, available_mib = parse_meminfo(f.read())
+    except Exception:
+        total_mib, available_mib = 0, 0
+    return {
+        "ram_total_mib": total_mib,
+        "ram_available_mib": available_mib,
+        "ram_used_mib": max(0, total_mib - available_mib),
+    }
+
+
+def _format_mib(mib):
+    return f"{mib / 1024:.1f} GB" if mib >= 1024 else f"{mib} MB"
+
+
+def build_ram_metrics(total_mib, available_mib, ai_ram_mib):
+    """Split system RAM into AI, other system, and free segments for the UI."""
+    total_mib = max(0, _parse_int(total_mib))
+    available_mib = max(0, min(_parse_int(available_mib), total_mib)) if total_mib else 0
+    used_mib = max(0, total_mib - available_mib)
+    ai_ram_mib = max(0, min(_parse_int(ai_ram_mib), used_mib)) if total_mib else 0
+    system_ram_mib = max(0, used_mib - ai_ram_mib)
+    free_mib = max(0, total_mib - used_mib)
+
+    if total_mib > 0:
+        used_pct = min(100, round(used_mib / total_mib * 100))
+        ai_pct = min(used_pct, round(ai_ram_mib / total_mib * 100))
+        system_pct = max(0, used_pct - ai_pct)
+    else:
+        used_pct = ai_pct = system_pct = 0
+
+    return {
+        "ram_total_mib": total_mib,
+        "ram_used_mib": used_mib,
+        "ram_available_mib": available_mib,
+        "ai_ram_mib": ai_ram_mib,
+        "system_ram_mib": system_ram_mib,
+        "ram_total_gb": _format_mib(total_mib) if total_mib else "N/A",
+        "ram_used_gb": _format_mib(used_mib) if total_mib else "N/A",
+        "ram_free_gb": _format_mib(free_mib) if total_mib else "N/A",
+        "total_ai_ram_gb": _format_mib(ai_ram_mib),
+        "system_ram_gb": _format_mib(system_ram_mib),
+        "ram_used_pct": used_pct,
+        "ai_ram_pct": ai_pct,
+        "system_ram_pct": system_pct,
+        "free_ram_pct": max(0, 100 - used_pct),
+        "is_ram_warning": total_mib > 0 and used_pct >= RAM_WARNING_PCT,
+    }
+
+
 def fetch_gpu_apps():
     apps = {}
     try:
@@ -302,6 +385,20 @@ def _read_proc_comm(pid, fallback=""):
     return fallback
 
 
+def _read_proc_anon_rss_kib(pid):
+    """Anonymous resident memory: real RAM pressure, unlike mmapped model files."""
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(0, int(parts[1]))
+    except Exception:
+        pass
+    return None
+
+
 def fetch_processes():
     procs = {}
     try:
@@ -329,12 +426,14 @@ def fetch_processes():
                 first_tok = args.split(None, 1)[0]
                 fallback_comm = os.path.basename(first_tok.strip("[]"))[:15]
                 comm = _read_proc_comm(pid, fallback=fallback_comm)
+                anon_kib = _read_proc_anon_rss_kib(pid)
                 procs[pid] = {
                     "pid": pid,
                     "ppid": ppid,
                     "cpu": cpu,
                     "mem": mem,
                     "rss_mib": round(rss_kib / 1024),
+                    "anon_rss_mib": round((anon_kib if anon_kib is not None else rss_kib) / 1024),
                     "uptime": etime,
                     "user": user,
                     "comm": comm,
@@ -443,6 +542,14 @@ def extract_model_name(args_str, comm="", port=None, router_status=None):
     return "Default Model"
 
 
+def _mask_inline_secrets(token):
+    token = _INLINE_BEARER_RE.sub(r"\1 ***", token)
+    token = _URL_CREDENTIALS_RE.sub(r"\1***@", token)
+    if _SECRET_VALUE_RE.match(token):
+        return "***"
+    return token
+
+
 def sanitize_cmd_str(cmd_str):
     try:
         tokens = shlex.split(cmd_str)
@@ -467,7 +574,7 @@ def sanitize_cmd_str(cmd_str):
             if k_low in SENSITIVE_FLAGS or any(s in k_low for s in ("api_key", "apikey", "secret", "password", "hf_token")):
                 sanitized.append(f"{k}=***")
                 continue
-        sanitized.append(tok)
+        sanitized.append(_mask_inline_secrets(tok))
     return shlex.join(sanitized)
 
 
@@ -705,6 +812,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
                 "port": 11434,
                 "vram_mib": vram_mib,
                 "rss_mib": proc_info.get("rss_mib", 0),
+                "anon_ram_mib": proc_info.get("anon_rss_mib", 0),
                 "cpu_pct": proc_info.get("cpu", 0.0),
                 "mem_pct": proc_info.get("mem", 0.0),
                 "uptime": proc_info.get("uptime", ""),
@@ -736,6 +844,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
             "port": 11434,
             "vram_mib": 0,
             "rss_mib": 0,
+            "anon_ram_mib": 0,
             "cpu_pct": 0.0,
             "mem_pct": 0.0,
             "uptime": "",
@@ -811,6 +920,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
                 "port": port if port else "-",
                 "vram_mib": vram_mib,
                 "rss_mib": p.get("rss_mib", 0),
+                "anon_ram_mib": p.get("anon_rss_mib", 0),
                 "cpu_pct": p["cpu"],
                 "mem_pct": p["mem"],
                 "uptime": p.get("uptime", ""),
@@ -850,6 +960,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
             parent = candidates[parent_cand]
             parent["vram_mib"] += cand["vram_mib"]
             parent["rss_mib"] += cand["rss_mib"]
+            parent["anon_ram_mib"] = parent.get("anon_ram_mib", 0) + cand.get("anon_ram_mib", 0)
             parent["cpu_pct"] = round(parent["cpu_pct"] + cand["cpu_pct"], 1)
             parent["mem_pct"] = round(parent["mem_pct"] + cand["mem_pct"], 1)
             if parent["port"] == "-" and cand["port"] != "-":
@@ -871,6 +982,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
                 if curr in roots:
                     roots[curr]["vram_mib"] += gpu_apps[p_id]
                     roots[curr]["rss_mib"] += p_info.get("rss_mib", 0)
+                    roots[curr]["anon_ram_mib"] = roots[curr].get("anon_ram_mib", 0) + p_info.get("anon_rss_mib", 0)
                     roots[curr]["cpu_pct"] = round(roots[curr]["cpu_pct"] + p_info["cpu"], 1)
                     break
                 curr = all_procs.get(curr, {}).get("ppid")
@@ -921,6 +1033,7 @@ def main():
         f_procs = pool.submit(fetch_processes)
         f_router = pool.submit(fetch_llama_router_status)
         f_ollama = pool.submit(fetch_ollama_status)
+        f_ram = pool.submit(fetch_ram_summary)
 
         gpu_info = f_gpu.result()
         gpu_apps = f_apps.result()
@@ -928,6 +1041,7 @@ def main():
         all_procs = f_procs.result()
         router_status = f_router.result()
         ollama_status = f_ollama.result()
+        ram_info = f_ram.result()
 
     servers = scan_ai_processes(
         gpu_apps, listening_ports, all_procs, custom_presets, router_status, ollama_status
@@ -935,6 +1049,10 @@ def main():
 
     total_ai_vram_mib = sum(s["vram_mib"] for s in servers)
     total_ai_gb = f"{total_ai_vram_mib / 1024:.1f} GB" if total_ai_vram_mib >= 1024 else f"{total_ai_vram_mib} MB"
+    total_ai_ram_mib = sum(s.get("anon_ram_mib", 0) for s in servers)
+    ram_metrics = build_ram_metrics(
+        ram_info["ram_total_mib"], ram_info["ram_available_mib"], total_ai_ram_mib
+    )
 
     gpu_available = gpu_info["gpu_available"]
     total_gpu_used = gpu_info["vram_used_mib"]
@@ -1037,6 +1155,21 @@ def main():
         "free_vram_pct": free_pct,
         "gpu_compute_pct": gpu_info["gpu_util_pct"],
         "is_warning": is_warning,
+        "ram_total_mib": ram_metrics["ram_total_mib"],
+        "ram_used_mib": ram_metrics["ram_used_mib"],
+        "ram_available_mib": ram_metrics["ram_available_mib"],
+        "ai_ram_mib": ram_metrics["ai_ram_mib"],
+        "system_ram_mib": ram_metrics["system_ram_mib"],
+        "ram_total_gb": ram_metrics["ram_total_gb"],
+        "ram_used_gb": ram_metrics["ram_used_gb"],
+        "ram_free_gb": ram_metrics["ram_free_gb"],
+        "total_ai_ram_gb": ram_metrics["total_ai_ram_gb"],
+        "system_ram_gb": ram_metrics["system_ram_gb"],
+        "ram_used_pct": ram_metrics["ram_used_pct"],
+        "ai_ram_pct": ram_metrics["ai_ram_pct"],
+        "system_ram_pct": ram_metrics["system_ram_pct"],
+        "free_ram_pct": ram_metrics["free_ram_pct"],
+        "is_ram_warning": ram_metrics["is_ram_warning"],
         "fit_recommendation": fit_recommendation,
         "presets": presets,
         "servers": servers,
