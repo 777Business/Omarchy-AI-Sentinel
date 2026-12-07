@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -218,8 +219,8 @@ BarWidget {
       height: Style.space(8)
       radius: root.getRounding(4)
       color: root.aiData.is_warning
-        ? Color.urgent
-        : (root.aiData.gpu_used_pct >= 70 ? Color.warning : Color.accent)
+        ? Commons.Color.urgent
+        : (root.aiData.gpu_used_pct >= 70 ? Commons.Color.warning : Commons.Color.accent)
       anchors.top: parent.top
       anchors.right: parent.right
       anchors.topMargin: Style.space(4)

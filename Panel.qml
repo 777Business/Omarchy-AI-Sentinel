@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -42,13 +43,15 @@ Panel {
     "is_warning": false,
     "fit_recommendation": "Checking VRAM...",
     "presets": [],
-    "servers": []
+    "servers": [],
+    "recent_events": []
   })
 
   property bool isSamplerRefreshing: false
   property var pendingStops: ({})
   property bool releasingAll: false
   property string launchingPresetId: ""
+  property string pendingLaunchPresetId: ""
   property string toastMessage: ""
   property bool toastIsError: false
   property bool showAddPresetForm: false
@@ -61,6 +64,15 @@ Panel {
 
   function getRounding(r) {
     return Style.cornerRadius > 0 ? Math.min(Style.cornerRadius, Style.space(r)) : Style.space(r)
+  }
+
+  function readyServerCount() {
+    var servers = root.aiData.servers || []
+    var count = 0
+    for (var i = 0; i < servers.length; i++) {
+      if (servers[i].health_status === "ready") count++
+    }
+    return count
   }
 
   function showToast(msg, isError) {
@@ -77,6 +89,13 @@ Panel {
       root.toastMessage = ""
       root.toastIsError = false
     }
+  }
+
+  Timer {
+    id: launchConfirmTimer
+    interval: 5000
+    repeat: false
+    onTriggered: root.pendingLaunchPresetId = ""
   }
 
   function open() {
@@ -208,11 +227,14 @@ Panel {
         }
       } else {
         if (msg) root.showToast(msg, false)
+        if (root.activeCtlKind === "start") root.launchingPresetId = ""
         if (root.activeCtlKind === "add-preset") {
           root.showAddPresetForm = false
           presetNameInput.text = ""
           presetPatternInput.text = ""
           presetCmdInput.text = ""
+          presetBudgetInput.text = ""
+          presetContextInput.text = ""
         }
       }
 
@@ -254,26 +276,42 @@ Panel {
       root.showToast(preset.name + " " + strings.t("alreadyRunning", "is already running"), false)
       return
     }
+    var overBudget = preset.gpu_budget_mib > 0 && root.aiData.gpu_available === true && preset.gpu_budget_mib > (root.aiData.gpu_free_mib || 0)
+    var force = overBudget && root.pendingLaunchPresetId === preset.id
+    if (overBudget && !force) {
+      root.pendingLaunchPresetId = preset.id
+      launchConfirmTimer.restart()
+      root.showToast(strings.t("budgetWarning", "Profile budget exceeds free VRAM. Click again to launch anyway."), true)
+      return
+    }
+    launchConfirmTimer.stop()
+    root.pendingLaunchPresetId = ""
     root.launchingPresetId = preset.id
     root.showToast(strings.t("starting", "Starting...") + " " + preset.name, false)
-    root.enqueueCtl(["start", preset.id], "start", preset.id, "Started " + preset.name)
+    root.enqueueCtl(force ? ["start", preset.id, "--force"] : ["start", preset.id], "start", preset.id, "Started " + preset.name)
   }
 
-  function addPreset(id, name, pattern, cmd) {
-    root.enqueueCtl(["add-preset", id, name, pattern, cmd], "add-preset", id, "Added preset: " + name)
+  function addPreset(id, name, pattern, cmd, budget, context) {
+    root.enqueueCtl(["add-preset", id, name, pattern, cmd, budget || "0", context || "0"], "add-preset", id, "Added preset: " + name)
   }
 
   function submitAddPreset() {
     var n = presetNameInput.text.trim()
     var pat = presetPatternInput.text.trim()
     var c = presetCmdInput.text.trim()
+    var budget = presetBudgetInput.text.trim() || "0"
+    var context = presetContextInput.text.trim() || "0"
     if (!n || !c) {
       root.showToast(strings.t("fillPresetFields", "Enter a preset name and command"), true)
       return
     }
     var id = n.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
     if (!id) id = "custom-preset"
-    root.addPreset(id, n, pat, c)
+    if (!/^\d+$/.test(budget) || !/^\d+$/.test(context)) {
+      root.showToast(strings.t("numericPresetFields", "GPU budget and context must be whole numbers"), true)
+      return
+    }
+    root.addPreset(id, n, pat, c, budget, context)
     keyCatcher.forceActiveFocus()
   }
 
@@ -283,6 +321,10 @@ Panel {
 
   function copyToClipboard(url) {
     root.enqueueCtl(["copy", url], "copy", url, "Copied: " + url)
+  }
+
+  function copyDiagnostics() {
+    root.enqueueCtl(["copy-diagnostics"], "copy-diagnostics", "", strings.t("diagnosticsCopied", "Diagnostics copied"))
   }
 
   KeyboardPanel {
@@ -298,7 +340,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: presetNameInput.activeFocus || presetPatternInput.activeFocus || presetCmdInput.activeFocus
+      blocked: presetNameInput.activeFocus || presetPatternInput.activeFocus || presetCmdInput.activeFocus || presetBudgetInput.activeFocus || presetContextInput.activeFocus
       onCloseRequested: {
         if (root.showAddPresetForm) {
           root.showAddPresetForm = false
@@ -351,7 +393,7 @@ Panel {
 
               Text {
                 text: "🧠 " + strings.t("title", "AI Sentinel")
-                color: Color.foreground
+                color: Commons.Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.subtitle
                 font.bold: true
@@ -363,18 +405,19 @@ Panel {
                 height: Style.space(18)
                 width: gpuNameText.implicitWidth + Style.space(10)
                 radius: root.getRounding(4)
-                color: Util.alpha(Color.foreground, 0.08)
+                color: Util.alpha(Commons.Color.foreground, 0.08)
                 border.width: 1
-                border.color: Util.alpha(Color.foreground, 0.14)
+                border.color: Util.alpha(Commons.Color.foreground, 0.14)
                 anchors.verticalCenter: parent.verticalCenter
 
                 Text {
                   id: gpuNameText
+                  textFormat: Text.PlainText
                   anchors.centerIn: parent
                   text: root.aiData.gpu_name || ""
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
-                  color: Util.alpha(Color.foreground, 0.78)
+                  color: Util.alpha(Commons.Color.foreground, 0.78)
                 }
               }
             }
@@ -404,6 +447,83 @@ Panel {
                   onStopped: refreshBtn.rotation = 0
                 }
               }
+
+              PanelActionButton {
+                iconText: "▤"
+                tooltipText: strings.t("copyDiagnostics", "Copy diagnostics")
+                onClicked: root.copyDiagnostics()
+              }
+            }
+          }
+
+          // At-a-glance state: separate service availability from GPU usage.
+          Rectangle {
+            width: parent.width
+            height: Style.space(58)
+            radius: root.getRounding(9)
+            color: Util.alpha(root.aiData.server_count > 0 ? Commons.Color.accent : Commons.Color.foreground, 0.09)
+            border.width: 1
+            border.color: Util.alpha(root.aiData.server_count > 0 ? Commons.Color.accent : Commons.Color.foreground, 0.24)
+
+            Rectangle {
+              width: Style.space(3)
+              radius: root.getRounding(2)
+              anchors.left: parent.left
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              color: root.aiData.server_count > 0 ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.28)
+            }
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(14)
+              anchors.rightMargin: Style.space(12)
+              spacing: Style.space(10)
+
+              Rectangle {
+                width: Style.space(28)
+                height: Style.space(28)
+                Layout.alignment: Qt.AlignVCenter
+                radius: root.getRounding(8)
+                color: Util.alpha(root.aiData.server_count > 0 ? Commons.Color.accent : Commons.Color.foreground, 0.16)
+                Text {
+                  anchors.centerIn: parent
+                  text: root.aiData.server_count > 0 ? "●" : "○"
+                  font.pixelSize: Style.font.body
+                  color: root.aiData.server_count > 0 ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.65)
+                }
+              }
+
+              Column {
+                Layout.fillWidth: true
+                spacing: Style.space(2)
+                Text {
+                  text: root.aiData.server_count === 0
+                    ? strings.t("noServerOnline", "NO LOCAL SERVER ONLINE")
+                    : (root.readyServerCount() > 0 ? strings.t("serverReady", "LOCAL SERVER READY") : strings.t("serverStarting", "LOCAL SERVER STARTING"))
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  color: Commons.Color.foreground
+                }
+                Text {
+                  text: root.aiData.server_count === 0
+                    ? strings.t("startFromPresets", "Start one from Quick Start below")
+                    : (root.readyServerCount() + " " + strings.t("readyCount", "ready") + " · " + root.aiData.server_count + " " + strings.t("serverCount", "server(s) detected"))
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  color: Util.alpha(Commons.Color.foreground, 0.68)
+                }
+              }
+
+              Text {
+                Layout.alignment: Qt.AlignVCenter
+                text: root.aiData.gpu_available ? strings.t("gpuConnected", "GPU CONNECTED") : strings.t("gpuUnavailable", "GPU NOT DETECTED")
+                font.family: Style.font.family
+                font.pixelSize: Math.max(9, Style.font.caption - 2)
+                font.bold: true
+                color: root.aiData.gpu_available ? Commons.Color.accent : Commons.Color.warning
+              }
             }
           }
 
@@ -413,12 +533,13 @@ Panel {
             width: parent.width
             implicitHeight: Math.max(Style.space(26), toastLabel.implicitHeight + Style.space(10))
             radius: root.getRounding(5)
-            color: root.toastIsError ? Util.alpha(Color.urgent, 0.22) : Util.alpha(Color.accent, 0.20)
+            color: root.toastIsError ? Util.alpha(Commons.Color.urgent, 0.22) : Util.alpha(Commons.Color.accent, 0.20)
             border.width: 1
-            border.color: root.toastIsError ? Color.urgent : Color.accent
+            border.color: root.toastIsError ? Commons.Color.urgent : Commons.Color.accent
 
             Text {
               id: toastLabel
+              textFormat: Text.PlainText
               anchors.centerIn: parent
               width: parent.width - Style.space(16)
               horizontalAlignment: Text.AlignHCenter
@@ -426,7 +547,7 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
-              color: root.toastIsError ? Color.urgent : Color.accent
+              color: root.toastIsError ? Commons.Color.urgent : Commons.Color.accent
               elide: Text.ElideRight
             }
           }
@@ -436,9 +557,9 @@ Panel {
             width: parent.width
             implicitHeight: heroCol.implicitHeight + Style.space(22)
             radius: root.getRounding(10)
-            color: Util.alpha(Color.foreground, 0.06)
+            color: Util.alpha(Commons.Color.foreground, 0.06)
             border.width: 1
-            border.color: root.aiData.is_warning ? Color.urgent : Util.alpha(Color.foreground, 0.16)
+            border.color: root.aiData.is_warning ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.16)
 
             Column {
               id: heroCol
@@ -456,7 +577,7 @@ Panel {
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: true
-                  color: Util.alpha(Color.foreground, 0.70)
+                  color: Util.alpha(Commons.Color.foreground, 0.70)
                   Layout.fillWidth: true
                 }
                 Text {
@@ -466,7 +587,7 @@ Panel {
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: true
-                  color: root.aiData.is_warning ? Color.urgent : Color.accent
+                  color: root.aiData.is_warning ? Commons.Color.urgent : Commons.Color.accent
                 }
               }
 
@@ -476,7 +597,7 @@ Panel {
                 width: parent.width
                 height: Style.space(10)
                 radius: root.getRounding(5)
-                color: Util.alpha(Color.foreground, 0.10)
+                color: Util.alpha(Commons.Color.foreground, 0.10)
                 clip: true
 
                 Row {
@@ -485,14 +606,14 @@ Panel {
                   Rectangle {
                     width: Math.max(0, Math.min(vramBarTrack.width, vramBarTrack.width * (root.aiData.system_vram_pct / 100.0)))
                     height: parent.height
-                    color: Util.alpha(Color.foreground, 0.36)
+                    color: Util.alpha(Commons.Color.foreground, 0.36)
                     Behavior on width { NumberAnimation { duration: Style.duration(180) } }
                   }
 
                   Rectangle {
                     width: Math.max(0, Math.min(vramBarTrack.width, vramBarTrack.width * (root.aiData.ai_vram_pct / 100.0)))
                     height: parent.height
-                    color: root.aiData.is_warning ? Color.urgent : Color.accent
+                    color: root.aiData.is_warning ? Commons.Color.urgent : Commons.Color.accent
                     Behavior on width { NumberAnimation { duration: Style.duration(180) } }
                   }
                 }
@@ -509,14 +630,14 @@ Panel {
                     width: Style.space(7)
                     height: Style.space(7)
                     radius: Style.space(3)
-                    color: root.aiData.is_warning ? Color.urgent : Color.accent
+                    color: root.aiData.is_warning ? Commons.Color.urgent : Commons.Color.accent
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
                     text: strings.t("aiLabel", "AI") + ": " + (root.aiData.total_ai_vram_gb || "0 MB")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Color.foreground
+                    color: Commons.Color.foreground
                   }
                 }
 
@@ -526,14 +647,14 @@ Panel {
                     width: Style.space(7)
                     height: Style.space(7)
                     radius: Style.space(3)
-                    color: Util.alpha(Color.foreground, 0.42)
+                    color: Util.alpha(Commons.Color.foreground, 0.42)
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
                     text: strings.t("systemLabel", "System") + ": " + (root.aiData.system_vram_gb || "0 GB")
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.72)
+                    color: Util.alpha(Commons.Color.foreground, 0.72)
                   }
                 }
 
@@ -543,9 +664,9 @@ Panel {
                     width: Style.space(7)
                     height: Style.space(7)
                     radius: Style.space(3)
-                    color: Util.alpha(Color.foreground, 0.12)
+                    color: Util.alpha(Commons.Color.foreground, 0.12)
                     border.width: 1
-                    border.color: Util.alpha(Color.foreground, 0.42)
+                    border.color: Util.alpha(Commons.Color.foreground, 0.42)
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
@@ -553,7 +674,7 @@ Panel {
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
-                    color: Color.foreground
+                    color: Commons.Color.foreground
                   }
                 }
               }
@@ -568,7 +689,7 @@ Panel {
                   text: strings.t("gpuCompute", "Compute") + ": " + (root.aiData.gpu_compute_pct || 0) + "%"
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
-                  color: Util.alpha(Color.foreground, 0.75)
+                  color: Util.alpha(Commons.Color.foreground, 0.75)
                 }
 
                 Rectangle {
@@ -576,14 +697,14 @@ Panel {
                   Layout.fillWidth: true
                   height: Style.space(4)
                   radius: Style.space(2)
-                  color: Util.alpha(Color.foreground, 0.10)
+                  color: Util.alpha(Commons.Color.foreground, 0.10)
                   clip: true
 
                   Rectangle {
                     width: Math.max(0, Math.min(parent.width, parent.width * ((root.aiData.gpu_compute_pct || 0) / 100.0)))
                     height: parent.height
                     radius: parent.radius
-                    color: (root.aiData.gpu_compute_pct || 0) >= 85 ? Color.warning : Color.accent
+                    color: (root.aiData.gpu_compute_pct || 0) >= 85 ? Commons.Color.warning : Commons.Color.accent
                     Behavior on width { NumberAnimation { duration: Style.duration(180) } }
                   }
                 }
@@ -593,7 +714,7 @@ Panel {
                   text: root.aiData.gpu_temp_c + "°C"
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
-                  color: (root.aiData.gpu_temp_c >= 80) ? Color.urgent : Util.alpha(Color.foreground, 0.75)
+                  color: (root.aiData.gpu_temp_c >= 80) ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.75)
                 }
 
                 Text {
@@ -601,7 +722,7 @@ Panel {
                   text: root.aiData.gpu_power_w + "W"
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
-                  color: Util.alpha(Color.foreground, 0.75)
+                  color: Util.alpha(Commons.Color.foreground, 0.75)
                 }
               }
 
@@ -610,9 +731,9 @@ Panel {
                 width: parent.width
                 height: Style.space(24)
                 radius: root.getRounding(5)
-                color: Util.alpha(Color.foreground, 0.05)
+                color: Util.alpha(Commons.Color.foreground, 0.05)
                 border.width: 1
-                border.color: Util.alpha(Color.foreground, 0.12)
+                border.color: Util.alpha(Commons.Color.foreground, 0.12)
 
                 Text {
                   anchors.centerIn: parent
@@ -620,26 +741,26 @@ Panel {
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   font.bold: true
-                  color: root.aiData.is_warning ? Color.urgent : Color.foreground
+                  color: root.aiData.is_warning ? Commons.Color.urgent : Commons.Color.foreground
                 }
               }
 
               // Emergency Free All VRAM button
               Rectangle {
                 id: panicBtn
-                readonly property bool hasActive: root.aiData.server_count > 0
+                readonly property bool hasActive: (root.aiData.servers || []).some(function(server) { return server.can_stop !== false })
                 width: parent.width
                 height: Style.space(34)
                 radius: root.getRounding(6)
                 color: root.releasingAll
-                  ? Color.urgent
+                  ? Commons.Color.urgent
                   : (freeArea.containsMouse
-                    ? Color.urgent
-                    : (hasActive ? Util.alpha(Color.urgent, 0.22) : Util.alpha(Color.foreground, 0.06)))
+                    ? Commons.Color.urgent
+                    : (hasActive ? Util.alpha(Commons.Color.urgent, 0.22) : Util.alpha(Commons.Color.foreground, 0.06)))
                 border.width: 1
                 border.color: (hasActive || freeArea.containsMouse || root.releasingAll)
-                  ? Color.urgent
-                  : Util.alpha(Color.foreground, 0.18)
+                  ? Commons.Color.urgent
+                  : Util.alpha(Commons.Color.foreground, 0.18)
 
                 Row {
                   anchors.centerIn: parent
@@ -649,7 +770,7 @@ Panel {
                     font.pixelSize: Style.font.caption
                     color: (freeArea.containsMouse || root.releasingAll)
                       ? "#ffffff"
-                      : (panicBtn.hasActive ? Color.urgent : Util.alpha(Color.foreground, 0.75))
+                      : (panicBtn.hasActive ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.75))
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
@@ -663,7 +784,7 @@ Panel {
                     font.bold: true
                     color: (freeArea.containsMouse || root.releasingAll)
                       ? "#ffffff"
-                      : (panicBtn.hasActive ? Color.urgent : Util.alpha(Color.foreground, 0.80))
+                      : (panicBtn.hasActive ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.80))
                     anchors.verticalCenter: parent.verticalCenter
                   }
                 }
@@ -691,7 +812,7 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
-              color: Util.alpha(Color.foreground, 0.65)
+              color: Util.alpha(Commons.Color.foreground, 0.65)
               anchors.verticalCenter: parent.verticalCenter
             }
           }
@@ -702,9 +823,9 @@ Panel {
             width: parent.width
             height: Style.space(64)
             radius: root.getRounding(8)
-            color: Util.alpha(Color.foreground, 0.04)
+            color: Util.alpha(Commons.Color.foreground, 0.04)
             border.width: 1
-            border.color: Util.alpha(Color.foreground, 0.10)
+            border.color: Util.alpha(Commons.Color.foreground, 0.10)
 
             Column {
               anchors.centerIn: parent
@@ -714,14 +835,14 @@ Panel {
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
-                color: Color.foreground
+                color: Commons.Color.foreground
                 anchors.horizontalCenter: parent.horizontalCenter
               }
               Text {
                 text: strings.t("vramClear", "VRAM is completely clear for games & apps")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
-                color: Util.alpha(Color.foreground, 0.65)
+                color: Util.alpha(Commons.Color.foreground, 0.65)
                 anchors.horizontalCenter: parent.horizontalCenter
               }
             }
@@ -736,9 +857,9 @@ Panel {
               width: mainColumn.width
               implicitHeight: sCol.implicitHeight + Style.space(22)
               radius: root.getRounding(8)
-              color: isStopping ? Util.alpha(Color.foreground, 0.05) : Util.alpha(Color.accent, 0.10)
+              color: isStopping ? Util.alpha(Commons.Color.foreground, 0.05) : Util.alpha(Commons.Color.accent, 0.10)
               border.width: 1
-              border.color: isStopping ? Util.alpha(Color.foreground, 0.20) : Util.alpha(Color.accent, 0.35)
+              border.color: isStopping ? Util.alpha(Commons.Color.foreground, 0.20) : Util.alpha(Commons.Color.accent, 0.35)
               opacity: isStopping ? 0.65 : 1.0
               Behavior on opacity { NumberAnimation { duration: Style.duration(150) } }
 
@@ -763,16 +884,17 @@ Panel {
 
                     Text {
                       text: "●"
-                      color: serverCard.isStopping ? Color.warning : Color.accent
+                      color: serverCard.isStopping ? Commons.Color.warning : Commons.Color.accent
                       font.pixelSize: Style.font.caption
                       anchors.verticalCenter: parent.verticalCenter
                     }
                     Text {
+                      textFormat: Text.PlainText
                       text: modelData.name + (modelData.pid ? " (PID " + modelData.pid + ")" : "")
                       font.family: Style.font.family
                       font.pixelSize: Style.font.body
                       font.bold: true
-                      color: Color.foreground
+                      color: Commons.Color.foreground
                       elide: Text.ElideRight
                       width: Math.min(implicitWidth, parent.width - Style.space(14) - (svcBadge.visible ? svcBadge.width + Style.space(6) : 0))
                       anchors.verticalCenter: parent.verticalCenter
@@ -783,18 +905,18 @@ Panel {
                       height: Style.space(16)
                       width: svcBadgeText.implicitWidth + Style.space(8)
                       radius: root.getRounding(3)
-                      color: Util.alpha(Color.foreground, 0.10)
+                      color: Util.alpha(Commons.Color.foreground, 0.10)
                       border.width: 1
-                      border.color: Util.alpha(Color.foreground, 0.18)
+                      border.color: Util.alpha(Commons.Color.foreground, 0.18)
                       anchors.verticalCenter: parent.verticalCenter
 
                       Text {
                         id: svcBadgeText
                         anchors.centerIn: parent
-                        text: "systemd"
+                        text: "systemd · " + (modelData.service_scope || "?")
                         font.family: Style.font.family
                         font.pixelSize: Math.max(9, Style.font.caption - 2)
-                        color: Util.alpha(Color.foreground, 0.75)
+                        color: Util.alpha(Commons.Color.foreground, 0.75)
                       }
                     }
                   }
@@ -811,9 +933,9 @@ Panel {
                       width: Style.space(62)
                       height: Style.space(24)
                       radius: root.getRounding(4)
-                      color: copyArea.containsMouse ? Util.alpha(Color.foreground, 0.22) : Util.alpha(Color.foreground, 0.12)
+                      color: copyArea.containsMouse ? Util.alpha(Commons.Color.foreground, 0.22) : Util.alpha(Commons.Color.foreground, 0.12)
                       border.width: 1
-                      border.color: Util.alpha(Color.foreground, 0.20)
+                      border.color: Util.alpha(Commons.Color.foreground, 0.20)
 
                       Row {
                         anchors.centerIn: parent
@@ -828,7 +950,7 @@ Panel {
                           font.family: Style.font.family
                           font.pixelSize: Style.font.caption
                           font.bold: true
-                          color: Color.foreground
+                          color: Commons.Color.foreground
                           anchors.verticalCenter: parent.verticalCenter
                         }
                       }
@@ -848,9 +970,9 @@ Panel {
                       width: Style.space(56)
                       height: Style.space(24)
                       radius: root.getRounding(4)
-                      color: pinArea.containsMouse ? Util.alpha(Color.accent, 0.35) : Util.alpha(Color.accent, 0.20)
+                      color: pinArea.containsMouse ? Util.alpha(Commons.Color.accent, 0.35) : Util.alpha(Commons.Color.accent, 0.20)
                       border.width: 1
-                      border.color: Color.accent
+                      border.color: Commons.Color.accent
 
                       Text {
                         anchors.centerIn: parent
@@ -858,7 +980,7 @@ Panel {
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
-                        color: Color.accent
+                        color: Commons.Color.accent
                       }
 
                       MouseArea {
@@ -878,14 +1000,17 @@ Panel {
                     // Stop Button
                     Rectangle {
                       id: stopBtn
+                      visible: modelData.can_stop !== false
                       width: serverCard.isStopping ? Style.space(82) : Style.space(56)
                       height: Style.space(24)
                       radius: root.getRounding(4)
-                      color: serverCard.isStopping ? Color.warning : (stopArea.containsMouse ? Qt.darker(Color.urgent, 1.15) : Color.urgent)
+                      color: serverCard.isStopping ? Commons.Color.warning : (stopArea.containsMouse ? Qt.darker(Commons.Color.urgent, 1.15) : Commons.Color.urgent)
 
                       Text {
                         anchors.centerIn: parent
-                        text: serverCard.isStopping ? strings.t("stopping", "Stopping...") : strings.t("stop", "STOP")
+                        text: serverCard.isStopping
+                          ? strings.t("stopping", "Stopping...")
+                          : (modelData.engine === "ollama" && modelData.model_tag ? strings.t("unload", "UNLOAD") : strings.t("stop", "STOP"))
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption
                         font.bold: true
@@ -904,47 +1029,103 @@ Panel {
                         }
                       }
                     }
+
+                    Rectangle {
+                      visible: modelData.can_stop === false
+                      width: Style.space(58)
+                      height: Style.space(24)
+                      radius: root.getRounding(4)
+                      color: Util.alpha(Commons.Color.accent, 0.14)
+                      border.width: 1
+                      border.color: Util.alpha(Commons.Color.accent, 0.45)
+                      Text {
+                        textFormat: Text.PlainText
+                        anchors.centerIn: parent
+                        text: strings.t("online", "ONLINE")
+                        font.family: Style.font.family
+                        font.pixelSize: Style.font.caption
+                        font.bold: true
+                        color: Commons.Color.accent
+                      }
+                    }
                   }
                 }
 
                 // Model info
                 Text {
+                  textFormat: Text.PlainText
                   width: parent.width
                   text: strings.t("modelLabel", "Model") + ": " + modelData.model
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
-                  color: Color.foreground
+                  color: Commons.Color.foreground
                   elide: Text.ElideRight
+                }
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(7)
+                  Rectangle {
+                    height: Style.space(18)
+                    width: healthBadgeLabel.implicitWidth + Style.space(12)
+                    radius: root.getRounding(5)
+                    color: Util.alpha(modelData.health_status === "ready" ? Commons.Color.accent : (modelData.health_status === "degraded" ? Commons.Color.urgent : Commons.Color.warning), 0.16)
+                    border.width: 1
+                    border.color: Util.alpha(modelData.health_status === "ready" ? Commons.Color.accent : (modelData.health_status === "degraded" ? Commons.Color.urgent : Commons.Color.warning), 0.42)
+                    Text {
+                      id: healthBadgeLabel
+                      anchors.centerIn: parent
+                      text: (modelData.health_status || "unknown").toUpperCase()
+                      font.family: Style.font.family
+                      font.pixelSize: Math.max(9, Style.font.caption - 2)
+                      font.bold: true
+                      color: modelData.health_status === "ready" ? Commons.Color.accent : (modelData.health_status === "degraded" ? Commons.Color.urgent : Commons.Color.warning)
+                    }
+                  }
+                  Text {
+                    textFormat: Text.PlainText
+                    text: modelData.health_detail || strings.t("healthPending", "Waiting for local API response")
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    color: Util.alpha(Commons.Color.foreground, 0.68)
+                    elide: Text.ElideRight
+                    width: parent.width - Style.space(90)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
                 }
 
                 // Details badge row
                 Row {
                   spacing: Style.space(12)
                   Text {
+                    textFormat: Text.PlainText
                     text: strings.t("vramLabel", "VRAM") + ": " + modelData.vram_gb
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
-                    color: Color.accent
+                    color: Commons.Color.accent
                   }
                   Text {
+                    textFormat: Text.PlainText
                     visible: modelData.rss_mib > 0
                     text: strings.t("ramLabel", "RAM") + ": " + modelData.ram_gb
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.72)
+                    color: Util.alpha(Commons.Color.foreground, 0.72)
                   }
                   Text {
+                    textFormat: Text.PlainText
                     text: strings.t("portLabel", "Port") + ": " + modelData.port
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.72)
+                    color: Util.alpha(Commons.Color.foreground, 0.72)
                   }
                   Text {
+                    textFormat: Text.PlainText
                     text: strings.t("cpuLabel", "CPU") + ": " + modelData.cpu_pct + "%"
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.72)
+                    color: Util.alpha(Commons.Color.foreground, 0.72)
                   }
                 }
               }
@@ -963,7 +1144,7 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               font.bold: true
-              color: Util.alpha(Color.foreground, 0.65)
+              color: Util.alpha(Commons.Color.foreground, 0.65)
             }
 
             Rectangle {
@@ -973,9 +1154,9 @@ Panel {
               width: addPresetText.implicitWidth + Style.space(16)
               height: Style.space(22)
               radius: root.getRounding(4)
-              color: addPresetArea.containsMouse ? Util.alpha(Color.accent, 0.25) : Util.alpha(Color.accent, 0.12)
+              color: addPresetArea.containsMouse ? Util.alpha(Commons.Color.accent, 0.25) : Util.alpha(Commons.Color.accent, 0.12)
               border.width: 1
-              border.color: Util.alpha(Color.accent, 0.30)
+              border.color: Util.alpha(Commons.Color.accent, 0.30)
 
               Text {
                 id: addPresetText
@@ -984,7 +1165,7 @@ Panel {
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 font.bold: true
-                color: Color.accent
+                color: Commons.Color.accent
               }
 
               MouseArea {
@@ -1010,9 +1191,9 @@ Panel {
             width: parent.width
             implicitHeight: formCol.implicitHeight + Style.space(18)
             radius: root.getRounding(8)
-            color: Util.alpha(Color.foreground, 0.07)
+            color: Util.alpha(Commons.Color.foreground, 0.07)
             border.width: 1
-            border.color: Util.alpha(Color.accent, 0.40)
+            border.color: Util.alpha(Commons.Color.accent, 0.40)
 
             Column {
               id: formCol
@@ -1025,7 +1206,7 @@ Panel {
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 font.bold: true
-                color: Color.foreground
+                color: Commons.Color.foreground
               }
 
               Row {
@@ -1079,13 +1260,40 @@ Panel {
               }
 
               Row {
+                width: parent.width
+                spacing: Style.space(8)
+                TextField {
+                  id: presetBudgetInput
+                  width: (parent.width - Style.space(8)) / 2
+                  font.pixelSize: Style.font.caption
+                  verticalPadding: Style.space(5)
+                  placeholderText: strings.t("gpuBudgetPlaceholder", "GPU budget (MiB, optional)")
+                  inputMethodHints: Qt.ImhDigitsOnly
+                  KeyNavigation.tab: presetContextInput
+                  Keys.onReturnPressed: root.submitAddPreset()
+                  Keys.onEnterPressed: root.submitAddPreset()
+                }
+                TextField {
+                  id: presetContextInput
+                  width: (parent.width - Style.space(8)) / 2
+                  font.pixelSize: Style.font.caption
+                  verticalPadding: Style.space(5)
+                  placeholderText: strings.t("contextPlaceholder", "Context tokens (optional)")
+                  inputMethodHints: Qt.ImhDigitsOnly
+                  KeyNavigation.tab: presetNameInput
+                  Keys.onReturnPressed: root.submitAddPreset()
+                  Keys.onEnterPressed: root.submitAddPreset()
+                }
+              }
+
+              Row {
                 spacing: Style.space(8)
 
                 Rectangle {
                   width: saveLabel.implicitWidth + Style.space(22)
                   height: Style.space(26)
                   radius: root.getRounding(4)
-                  color: saveArea.containsMouse ? Qt.lighter(Color.accent, 1.1) : Color.accent
+                  color: saveArea.containsMouse ? Qt.lighter(Commons.Color.accent, 1.1) : Commons.Color.accent
 
                   Text {
                     id: saveLabel
@@ -1094,7 +1302,7 @@ Panel {
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: true
-                    color: Color.background
+                    color: Commons.Color.background
                   }
 
                   MouseArea {
@@ -1122,33 +1330,52 @@ Panel {
                 readonly property bool isLaunching: root.launchingPresetId === modelData.id
                 readonly property bool isOnline: modelData.is_active === true
                 width: Math.floor((mainColumn.width - (Style.space(6) * 2)) / 3)
-                height: Style.space(34)
+                height: Style.space(48)
                 radius: root.getRounding(6)
-                color: isLaunching ? Util.alpha(Color.accent, 0.25) : (pArea.containsMouse ? Util.alpha(Color.foreground, 0.16) : Util.alpha(Color.foreground, 0.08))
+                color: isLaunching ? Util.alpha(Commons.Color.accent, 0.25) : (pArea.containsMouse ? Util.alpha(Commons.Color.foreground, 0.16) : Util.alpha(Commons.Color.foreground, 0.08))
                 border.width: 1
-                border.color: isOnline ? Color.accent : Util.alpha(Color.foreground, 0.20)
+                border.color: isOnline ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.20)
 
                 Row {
-                  anchors.centerIn: parent
+                  anchors.top: parent.top
+                  anchors.topMargin: Style.space(4)
+                  anchors.horizontalCenter: parent.horizontalCenter
                   spacing: Style.space(4)
                   width: parent.width - Style.space(12)
 
                   Text {
                     text: isLaunching ? "⏳" : (isOnline ? "●" : "▶")
                     font.pixelSize: Style.font.caption
-                    color: isOnline ? "#10b981" : Color.accent
+                    color: isOnline ? "#10b981" : Commons.Color.accent
                     anchors.verticalCenter: parent.verticalCenter
                   }
                   Text {
-                    text: isLaunching ? strings.t("starting", "Starting...") : modelData.name
+                    textFormat: Text.PlainText
+                    text: isLaunching ? strings.t("starting", "Starting...") : (root.pendingLaunchPresetId === modelData.id ? strings.t("startAnyway", "START ANYWAY") : modelData.name)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     font.bold: isOnline || isLaunching
-                    color: Color.foreground
+                    color: Commons.Color.foreground
                     elide: Text.ElideRight
                     width: parent.width - Style.space(14)
                     anchors.verticalCenter: parent.verticalCenter
                   }
+                }
+
+                Text {
+                  anchors.bottom: parent.bottom
+                  anchors.bottomMargin: Style.space(4)
+                  anchors.horizontalCenter: parent.horizontalCenter
+                  textFormat: Text.PlainText
+                  text: modelData.service_state === "failed"
+                    ? strings.t("serviceFailed", "SERVICE FAILED")
+                    : ((modelData.gpu_budget_mib > 0 ? (modelData.gpu_budget_mib + " MiB") : "") + (modelData.context_size > 0 ? " · " + (modelData.context_size / 1000).toFixed(0) + "k ctx" : ""))
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 2)
+                  color: modelData.service_state === "failed" ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.62)
+                  elide: Text.ElideRight
+                  width: parent.width - Style.space(10)
+                  horizontalAlignment: Text.AlignHCenter
                 }
 
                 MouseArea {
@@ -1166,7 +1393,7 @@ Panel {
                   width: Style.space(14)
                   height: Style.space(14)
                   radius: root.getRounding(3)
-                  color: delArea.containsMouse ? Color.urgent : Util.alpha(Color.foreground, 0.25)
+                  color: delArea.containsMouse ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.25)
                   anchors.top: parent.top
                   anchors.right: parent.right
                   anchors.topMargin: Style.space(2)
@@ -1187,6 +1414,41 @@ Panel {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: root.removePreset(modelData.id)
                   }
+                }
+              }
+            }
+          }
+
+          Rectangle {
+            visible: (root.aiData.recent_events || []).length > 0
+            width: parent.width
+            implicitHeight: eventsCol.implicitHeight + Style.space(16)
+            radius: root.getRounding(8)
+            color: Util.alpha(Commons.Color.foreground, 0.04)
+            border.width: 1
+            border.color: Util.alpha(Commons.Color.foreground, 0.12)
+            Column {
+              id: eventsCol
+              anchors.fill: parent
+              anchors.margins: Style.space(8)
+              spacing: Style.space(4)
+              Text {
+                text: strings.t("recentActivity", "RECENT ACTIVITY")
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                color: Util.alpha(Commons.Color.foreground, 0.65)
+              }
+              Repeater {
+                model: (root.aiData.recent_events || []).slice(0, 6)
+                delegate: Text {
+                  width: eventsCol.width
+                  textFormat: Text.PlainText
+                  text: (modelData.kind || "event").toUpperCase() + " · " + (modelData.message || "")
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  color: Util.alpha(Commons.Color.foreground, 0.78)
+                  elide: Text.ElideRight
                 }
               }
             }

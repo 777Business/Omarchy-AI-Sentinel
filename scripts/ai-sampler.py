@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -11,6 +12,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 CONFIG_DIR = os.path.expanduser("~/.config/omarchy-ai-sentinel")
 CUSTOM_PRESETS_FILE = os.path.join(CONFIG_DIR, "custom_presets.json")
+_STATE_MODULE = None
+
+
+def state_store():
+    global _STATE_MODULE
+    if _STATE_MODULE is None:
+        state_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sentinel_state.py")
+        spec = importlib.util.spec_from_file_location("sentinel_state", state_path)
+        _STATE_MODULE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_STATE_MODULE)
+    return _STATE_MODULE
 
 SENSITIVE_FLAGS = {
     "--api-key", "-api-key", "--apikey", "--hf-token", "--token",
@@ -46,6 +58,8 @@ def load_custom_presets():
                     "name": name,
                     "pattern": pattern or pid,
                     "cmd": cmd,
+                    "gpu_budget_mib": max(0, _parse_int(item.get("gpu_budget_mib"), 0)),
+                    "context_size": max(0, _parse_int(item.get("context_size"), 0)),
                 })
         return valid
     except Exception:
@@ -457,7 +471,7 @@ def sanitize_cmd_str(cmd_str):
     return shlex.join(sanitized)
 
 
-def is_systemd_service(pid):
+def get_systemd_service(pid):
     if not isinstance(pid, int):
         return None
     FORBIDDEN_UNITS = (
@@ -467,7 +481,7 @@ def is_systemd_service(pid):
         "pulseaudio", "polkit", "graphical"
     )
     ALLOWED_AI_SERVICE_PREFIXES = (
-        "llama", "ollama", "strata", "voicestudio", "voxtype",
+        "llama", "qwen4-server", "ollama", "strata", "voicestudio", "voxtype",
         "vllm", "koboldcpp", "tgi", "text-generation", "lmstudio",
         "localai", "tabbyapi", "aphrodite"
     )
@@ -475,6 +489,7 @@ def is_systemd_service(pid):
         with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         user_pattern = r"(?:^|/)user@\d+\.service/(?:.*/)?([^/\s]+\.service)"
+        system_pattern = r"(?:^|/)system\.slice/(?:.*/)?([^/\s]+\.service)"
         for line in content.splitlines():
             m = re.search(user_pattern, line)
             if m:
@@ -482,10 +497,57 @@ def is_systemd_service(pid):
                 if any(f in unit for f in FORBIDDEN_UNITS):
                     continue
                 if any(unit.startswith(p) for p in ALLOWED_AI_SERVICE_PREFIXES):
-                    return m.group(1)
+                    return {"unit": m.group(1), "scope": "user"}
+            m = re.search(system_pattern, line)
+            if m:
+                unit = m.group(1).lower()
+                if any(f in unit for f in FORBIDDEN_UNITS):
+                    continue
+                if any(unit.startswith(p) for p in ALLOWED_AI_SERVICE_PREFIXES):
+                    return {"unit": m.group(1), "scope": "system"}
     except Exception:
         pass
     return None
+
+
+def is_systemd_service(pid):
+    service = get_systemd_service(pid)
+    return service.get("unit") if service else None
+
+
+def systemd_unit_state(unit, scope="user"):
+    if not unit:
+        return "unknown"
+    prefix = ["systemctl"] + (["--user"] if scope == "user" else [])
+    try:
+        result = subprocess.run(
+            prefix + ["show", unit, "--property=ActiveState", "--value"],
+            capture_output=True, text=True, timeout=0.35,
+        )
+        state = result.stdout.strip().splitlines()[0].lower() if result.stdout.strip() else "unknown"
+        return state if state in ("active", "inactive", "failed", "activating", "deactivating", "reloading") else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def probe_server_health(port, engine=""):
+    if not isinstance(port, int) or port <= 0:
+        return "unknown", "No local API port detected"
+    paths = ["/health", "/healthz", "/v1/models"]
+    if engine == "ollama":
+        paths.insert(0, "/api/tags")
+    for path in paths:
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+            with urllib.request.urlopen(req, timeout=0.22) as response:
+                if 200 <= response.status < 300:
+                    return "ready", f"Responding at {path}"
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403):
+                return "ready", f"API responds at {path} (authentication required)"
+        except Exception:
+            continue
+    return "starting", "Process is listening; API has not passed a health check"
 
 
 def get_process_cmd(pid, fallback=""):
@@ -575,7 +637,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
     ]
 
     for cp in custom_presets:
-        pat = cp.get("pattern", "").strip().lower()
+        pat = (cp.get("pattern") or "").strip().lower()
         if pat:
             patterns.append((pat, cp["name"], cp["id"]))
 
@@ -628,7 +690,8 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
             target_id = f"ollama:{model_tag}"
             display_pid = matched_pid if matched_pid else 11434
             proc_info = all_procs.get(matched_pid, {}) if matched_pid else {}
-            svc_unit = is_systemd_service(matched_pid) if matched_pid else None
+            svc = get_systemd_service(matched_pid) if matched_pid else None
+            svc_unit = svc.get("unit") if svc else None
             if not svc_unit and proc_info.get("user") == "ollama":
                 svc_unit = "ollama.service"
 
@@ -646,15 +709,48 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
                 "mem_pct": proc_info.get("mem", 0.0),
                 "uptime": proc_info.get("uptime", ""),
                 "service_unit": svc_unit,
+                "service_scope": svc.get("scope", "system") if svc else ("system" if proc_info.get("user") == "ollama" else ""),
                 "is_saved": True,
                 "cmd": f"ollama run {model_tag}",
                 "comm": "ollama",
                 "is_ollama_api": True,
                 "model_tag": model_tag,
+                "can_stop": True,
                 "pin_id": "ollama",
                 "pin_name": "Ollama",
                 "pin_pattern": "ollama",
             }
+
+    # Ollama is also a server when its daemon is healthy but no model is loaded.
+    # Previously the idle daemon was deliberately skipped, which made Sentinel
+    # report "No AI servers running" immediately after boot and hid a server it
+    # could still manage on port 11434.
+    if ollama_status is not None and not ollama_status.get("models"):
+        candidates["ollama_daemon"] = {
+            "pid": None,
+            "target_id": "ollama-daemon",
+            "ppid": 1,
+            "name": "Ollama",
+            "engine": "ollama",
+            "model": "No model loaded",
+            "port": 11434,
+            "vram_mib": 0,
+            "rss_mib": 0,
+            "cpu_pct": 0.0,
+            "mem_pct": 0.0,
+            "uptime": "",
+            "service_unit": "ollama.service",
+            "service_scope": "system",
+            "is_saved": True,
+            "cmd": "ollama serve",
+            "comm": "ollama",
+            "is_ollama_api": True,
+            "model_tag": "",
+            "can_stop": True,
+            "pin_id": "ollama",
+            "pin_name": "Ollama",
+            "pin_pattern": "ollama",
+        }
 
     # Step 2: Ingest general OS processes
     for pid, p in all_procs.items():
@@ -700,7 +796,8 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
 
             port = pick_primary_port(listening_ports.get(pid, []))
             model = extract_model_name(args, comm, port, router_status)
-            service_unit = is_systemd_service(pid)
+            svc = get_systemd_service(pid)
+            service_unit = svc.get("unit") if svc else None
             cmd_full = get_process_cmd(pid, fallback=args)
             pin_id, pin_name, pin_pattern = derive_pin_info(comm, args, friendly_name)
 
@@ -718,10 +815,12 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
                 "mem_pct": p["mem"],
                 "uptime": p.get("uptime", ""),
                 "service_unit": service_unit,
+                "service_scope": svc.get("scope", "") if svc else "",
                 "is_saved": is_saved,
                 "cmd": cmd_full,
                 "comm": comm,
                 "is_ollama_api": False,
+                "can_stop": True,
                 "pin_id": pin_id,
                 "pin_name": pin_name,
                 "pin_pattern": pin_pattern,
@@ -794,6 +893,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
 
     # Step 6: Format display representation
     for s in roots.values():
+        s["health_status"], s["health_detail"] = probe_server_health(s.get("port"), s.get("engine", ""))
         vram_mib = s["vram_mib"]
         rss_mib = s.get("rss_mib", 0)
         s["vram_gb"] = f"{vram_mib / 1024:.1f} GB" if vram_mib >= 1024 else f"{vram_mib} MB"
@@ -807,6 +907,7 @@ def scan_ai_processes(gpu_apps, listening_ports, all_procs, custom_presets, rout
         servers.append(s)
 
     servers.sort(key=lambda x: (-x["vram_mib"], x["name"], str(x["pid"])))
+    state_store().record_health_changes(servers)
     return servers
 
 
@@ -864,15 +965,15 @@ def main():
         badge_status = "idle"
 
     builtins = [
-        {"id": "llama-server", "name": "Llama Server", "engine": "llama-server", "cmd": "systemctl --user start llama-server.service"},
+        {"id": "llama-server", "name": "Llama Server", "engine": "llama-server", "cmd": "systemctl --user start llama-server.service", "unit": "llama-server.service"},
+        {"id": "qwen4-server", "name": "Qwen4 Server", "engine": "qwen4-server", "cmd": "systemctl --user start qwen4-server.service", "unit": "qwen4-server.service"},
         {"id": "dsh", "name": "DeepSeek", "engine": "dsh", "cmd": "dsh web"},
-        {"id": "ollama", "name": "Ollama", "engine": "ollama", "cmd": "ollama serve"},
+        {"id": "ollama", "name": "Ollama", "engine": "ollama", "cmd": "ollama serve", "unit": "ollama.service", "scope": "system"},
         {"id": "strata", "name": "Strata", "engine": "strata", "cmd": "strata launch"},
-        {"id": "voicestudio", "name": "VoiceStudio", "engine": "voicestudio", "cmd": "systemctl --user start voicestudio.service"},
+        {"id": "voicestudio", "name": "VoiceStudio", "engine": "voicestudio", "cmd": "systemctl --user start voicestudio.service", "unit": "voicestudio.service"},
         {"id": "vllm", "name": "vLLM", "engine": "vllm", "cmd": "vllm serve"},
     ]
 
-    active_engines = {s["engine"] for s in servers}
     custom_by_id = {cp["id"]: cp for cp in custom_presets}
 
     presets = []
@@ -882,7 +983,7 @@ def main():
             cp = custom_by_id.pop(b["id"])
             cp_dict = dict(cp)
             cp_dict["is_custom"] = True
-            pat = cp.get("pattern", "").strip().lower()
+            pat = (cp.get("pattern") or "").strip().lower()
             cp_dict["is_active"] = bool(pat) and any(
                 pat in s["comm"].lower() or pat in s["cmd"].lower() or pat == s["engine"].lower()
                 for s in servers
@@ -891,13 +992,19 @@ def main():
         else:
             b_dict = dict(b)
             b_dict["is_custom"] = False
-            b_dict["is_active"] = (b["engine"] in active_engines) or (b["id"] in active_engines)
+            b_dict["service_state"] = systemd_unit_state(b.get("unit"), b.get("scope", "user")) if b.get("unit") else "unknown"
+            b_dict["is_active"] = any(
+                (s.get("service_unit") or "").lower() == f"{b['id']}.service"
+                or (b["id"] != "qwen4-server" and s["engine"] == b["engine"])
+                for s in servers
+            ) or b_dict["service_state"] in ("active", "activating")
+            b_dict["status"] = "active" if b_dict["is_active"] else b_dict["service_state"]
             presets.append(b_dict)
 
     for cp in custom_by_id.values():
         cp_dict = dict(cp)
         cp_dict["is_custom"] = True
-        pat = cp.get("pattern", "").strip().lower()
+        pat = (cp.get("pattern") or "").strip().lower()
         cp_dict["is_active"] = bool(pat) and any(
             pat in s["comm"].lower() or pat in s["cmd"].lower() or pat == s["engine"].lower()
             for s in servers
@@ -933,6 +1040,7 @@ def main():
         "fit_recommendation": fit_recommendation,
         "presets": presets,
         "servers": servers,
+        "recent_events": state_store().recent_events(6),
     }
 
     print(json.dumps(data, indent=2))

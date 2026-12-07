@@ -14,6 +14,8 @@ import urllib.request
 
 CONFIG_DIR = os.path.expanduser("~/.config/omarchy-ai-sentinel")
 CUSTOM_PRESETS_FILE = os.path.join(CONFIG_DIR, "custom_presets.json")
+EVENTS_FILE = os.path.join(CONFIG_DIR, "events.json")
+MAX_EVENTS = 100
 
 # Core system, window manager, desktop compositor, and user session components
 # that must NEVER be killed or signaled under any circumstances.
@@ -39,7 +41,7 @@ FORBIDDEN_SERVICE_KEYWORDS = (
 )
 
 ALLOWED_AI_SERVICE_PREFIXES = (
-    "llama-server", "llama-router", "ollama", "strata", "voicestudio",
+    "llama-server", "llama-router", "qwen4-server", "ollama", "strata", "voicestudio",
     "voxtype", "vllm", "koboldcpp", "tgi", "text-generation", "lmstudio",
     "localai", "tabbyapi", "aphrodite",
 )
@@ -73,12 +75,21 @@ def load_custom_presets():
                 "name": str(item.get("name", "")).strip(),
                 "pattern": str(item.get("pattern", "")).strip(),
                 "cmd": str(item.get("cmd", "")).strip(),
+                "gpu_budget_mib": _parse_nonnegative(item.get("gpu_budget_mib")),
+                "context_size": _parse_nonnegative(item.get("context_size")),
             }
             for item in items
             if isinstance(item, dict) and item.get("id") and item.get("name") and item.get("cmd")
         ]
     except Exception:
         return []
+
+
+def _parse_nonnegative(value):
+    try:
+        return max(0, min(int(value or 0), 16_777_216))
+    except (ValueError, TypeError, OverflowError):
+        return 0
 
 
 def save_custom_presets(presets):
@@ -101,7 +112,7 @@ def _derive_pattern_from_cmd(argv, fallback_id):
     return fallback_id[:64]
 
 
-def add_preset(preset_id, name, pattern, cmd):
+def add_preset(preset_id, name, pattern, cmd, gpu_budget_mib=0, context_size=0):
     preset_id = re.sub(r"[^a-zA-Z0-9_\-.]", "", preset_id.strip().lower()).strip("-.")
     if not preset_id:
         print("[AI Sentinel] Invalid preset ID")
@@ -123,6 +134,12 @@ def add_preset(preset_id, name, pattern, cmd):
         return False
 
     clean_pattern = pattern.strip()[:64] if pattern and pattern.strip() else _derive_pattern_from_cmd(argv, preset_id)
+    try:
+        gpu_budget_mib = max(0, min(int(gpu_budget_mib or 0), 1024 * 1024))
+        context_size = max(0, min(int(context_size or 0), 16_777_216))
+    except (ValueError, TypeError):
+        print("[AI Sentinel] GPU budget and context must be whole numbers")
+        return False
 
     presets = load_custom_presets()
     for p in presets:
@@ -130,6 +147,8 @@ def add_preset(preset_id, name, pattern, cmd):
             p["name"] = name
             p["pattern"] = clean_pattern
             p["cmd"] = clean_cmd
+            p["gpu_budget_mib"] = gpu_budget_mib
+            p["context_size"] = context_size
             save_custom_presets(presets)
             print(f"Updated preset: {name}")
             return True
@@ -139,6 +158,8 @@ def add_preset(preset_id, name, pattern, cmd):
         "name": name,
         "pattern": clean_pattern,
         "cmd": clean_cmd,
+        "gpu_budget_mib": gpu_budget_mib,
+        "context_size": context_size,
     })
     save_custom_presets(presets)
     print(f"Added preset: {name}")
@@ -214,6 +235,7 @@ def get_systemd_unit(pid):
         with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         user_pattern = r"(?:^|/)user@\d+\.service/(?:.*/)?([^/\s]+\.service)"
+        system_pattern = r"(?:^|/)system\.slice/(?:.*/)?([^/\s]+\.service)"
         for line in content.splitlines():
             m = re.search(user_pattern, line)
             if m:
@@ -221,7 +243,14 @@ def get_systemd_unit(pid):
                 if any(k in unit for k in FORBIDDEN_SERVICE_KEYWORDS):
                     continue
                 if any(unit.startswith(p) for p in ALLOWED_AI_SERVICE_PREFIXES):
-                    return m.group(1)
+                    return {"unit": m.group(1), "scope": "user"}
+            m = re.search(system_pattern, line)
+            if m:
+                unit = m.group(1).lower()
+                if any(k in unit for k in FORBIDDEN_SERVICE_KEYWORDS):
+                    continue
+                if any(unit.startswith(p) for p in ALLOWED_AI_SERVICE_PREFIXES):
+                    return {"unit": m.group(1), "scope": "system"}
     except Exception:
         pass
     return None
@@ -280,6 +309,18 @@ def get_direct_children(parent_pid):
 
 
 def stop_target(target):
+    # Idle Ollama is represented by a synthetic API target because its daemon
+    # PID is not a model runner. The packaged Ollama daemon is system managed.
+    if str(target) == "ollama-daemon":
+        result = subprocess.run(["systemctl", "stop", "ollama.service"], capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "permission denied").strip().splitlines()
+            print(f"Could not stop ollama.service: {detail[-1] if detail else 'permission denied'}")
+            return False
+        print("Stopped ollama.service")
+        record_event("stop", "Stopped ollama.service")
+        return True
+
     # Case 1: Ollama model tag
     if str(target).startswith("ollama:"):
         model_tag = str(target).split("ollama:", 1)[1]
@@ -317,14 +358,20 @@ def stop_target(target):
         return False
 
     # Case 2: Systemd managed AI unit
-    unit = get_systemd_unit(pid)
-    if unit:
-        check = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit])
+    service = get_systemd_unit(pid)
+    if service:
+        unit = service["unit"]
+        systemctl = ["systemctl"] + (["--user"] if service["scope"] == "user" else [])
+        check = subprocess.run(systemctl + ["is-active", "--quiet", unit])
         if check.returncode == 0:
-            subprocess.run(["systemctl", "--user", "stop", unit], stderr=subprocess.DEVNULL)
+            stopped = subprocess.run(systemctl + ["stop", unit], capture_output=True, text=True)
+            if stopped.returncode != 0:
+                detail = (stopped.stderr or stopped.stdout or "permission denied").strip().splitlines()
+                print(f"Could not stop {unit}: {detail[-1] if detail else 'permission denied'}")
+                return False
             for _ in range(10):
                 time.sleep(0.1)
-                chk = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit])
+                chk = subprocess.run(systemctl + ["is-active", "--quiet", unit])
                 if chk.returncode != 0:
                     print(f"Stopped {unit}")
                     return True
@@ -385,6 +432,7 @@ def stop_target(target):
 
 def stop_all():
     stopped_count = 0
+    stop_errors = []
 
     # 1. Unload all Ollama models and router models cleanly via API
     stopped_count += unload_all_ollama_models()
@@ -395,6 +443,7 @@ def stop_all():
     allowed_services = [
         "llama-server.service",
         "llama-router.service",
+        "qwen4-server.service",
         "voicestudio.service",
         "strata.service",
         "voxtype.service",
@@ -407,8 +456,19 @@ def stop_all():
     for s in allowed_services:
         check = subprocess.run(["systemctl", "--user", "is-active", "--quiet", s])
         if check.returncode == 0:
-            subprocess.run(["systemctl", "--user", "stop", s], stderr=subprocess.DEVNULL)
-            stopped_count += 1
+            result = subprocess.run(["systemctl", "--user", "stop", s], capture_output=True, text=True)
+            if result.returncode == 0:
+                stopped_count += 1
+            else:
+                stop_errors.append((result.stderr or result.stdout or s).strip().splitlines()[-1])
+        # Some installs run model servers as system units (notably Ollama).
+        check = subprocess.run(["systemctl", "is-active", "--quiet", s])
+        if check.returncode == 0:
+            result = subprocess.run(["systemctl", "stop", s], capture_output=True, text=True)
+            if result.returncode == 0:
+                stopped_count += 1
+            else:
+                stop_errors.append((result.stderr or result.stdout or s).strip().splitlines()[-1])
 
     # 3. Discover active AI server PIDs using the same safe scanner logic
     safe_pids = set()
@@ -466,6 +526,11 @@ def stop_all():
             except OSError:
                 pass
 
+    if stop_errors:
+        record_event("stop", "Stop all completed with service errors", "; ".join(stop_errors[:3]))
+        print(f"Stopped {stopped_count} target(s); service error: {stop_errors[0]}")
+        return False
+    record_event("stop", f"Stop all completed: {stopped_count} target(s)")
     print(f"VRAM released ({stopped_count} target(s) stopped)" if stopped_count else "VRAM already clear")
     return True
 
@@ -554,14 +619,25 @@ def run_command_safely(cmd_str, label=None):
     return True
 
 
-def start_engine(engine_name):
+def start_engine(engine_name, force=False):
     custom_presets = load_custom_presets()
     for cp in custom_presets:
         if cp["id"] == engine_name:
-            return run_command_safely(cp["cmd"], label=cp["name"])
+            budget = cp.get("gpu_budget_mib", 0)
+            if budget and not force:
+                sampler = _load_sampler_module()
+                gpu = sampler.fetch_gpu_summary()
+                free_mib = gpu.get("vram_free_mib", 0)
+                if gpu.get("gpu_available") and budget > free_mib:
+                    print(f"GPU budget is {budget} MiB, but only {free_mib} MiB is free. Confirm launch to override.")
+                    return False
+            ok = run_command_safely(cp["cmd"], label=cp["name"])
+            record_event("start" if ok else "error", f"{'Started' if ok else 'Failed to start'} profile: {cp['name']}", f"Budget {budget} MiB; context {cp.get('context_size', 0)}")
+            return ok
 
     builtin_commands = {
         "llama-server": ("Llama Server", "systemctl --user start llama-server.service"),
+        "qwen4-server": ("Qwen4 Server", "systemctl --user start qwen4-server.service"),
         "llama-router": ("Llama Router", "systemctl --user start llama-router.service"),
         "dsh": ("DeepSeek", "dsh web"),
         "ollama": ("Ollama", "ollama serve"),
@@ -574,7 +650,9 @@ def start_engine(engine_name):
 
     if engine_name in builtin_commands:
         label, cmd = builtin_commands[engine_name]
-        return run_command_safely(cmd, label=label)
+        ok = run_command_safely(cmd, label=label)
+        record_event("start" if ok else "error", f"{'Started' if ok else 'Failed to start'} {label}")
+        return ok
 
     print(f"Unknown engine: {engine_name}")
     return False
@@ -592,7 +670,7 @@ def copy_to_clipboard(text):
                 p = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 p.communicate(input=text.encode("utf-8"), timeout=2)
                 if p.returncode == 0:
-                    print(f"Copied: {text}")
+                    print("Copied to clipboard")
                     return True
             except Exception as e:
                 print(f"Clipboard error ({binary}): {e}")
@@ -601,9 +679,58 @@ def copy_to_clipboard(text):
     return False
 
 
+def record_event(kind, message, detail=""):
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    events = []
+    try:
+        with open(EVENTS_FILE, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, list):
+            events = loaded
+    except (OSError, ValueError, TypeError):
+        pass
+    events.append({
+        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "kind": str(kind)[:24],
+        "message": str(message)[:180],
+        "detail": str(detail)[:240],
+    })
+    tmp_path = f"{EVENTS_FILE}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(events[-MAX_EVENTS:], f, ensure_ascii=False)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, EVENTS_FILE)
+
+
+def build_diagnostics():
+    sampler_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai-sampler.py")
+    result = subprocess.run([sys.executable, sampler_path], capture_output=True, text=True, timeout=8)
+    try:
+        snapshot = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        snapshot = {"sampler_error": "Could not read sampler output"}
+    servers = []
+    for server in snapshot.get("servers", []):
+        if not isinstance(server, dict):
+            continue
+        projected = {k: server.get(k) for k in ("name", "engine", "model", "port", "health_status", "health_detail", "service_unit", "service_scope", "vram_mib", "rss_mib")}
+        model = projected.get("model")
+        if isinstance(model, str) and (model.startswith(("/", "~/")) or re.match(r"^[A-Za-z]:[\\/]", model)):
+            projected["model"] = os.path.basename(os.path.normpath(os.path.expanduser(model)))
+        servers.append(projected)
+    safe = {
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "gpu": {k: snapshot.get(k) for k in ("gpu_name", "gpu_vendor", "gpu_total_mib", "gpu_used_mib", "gpu_free_mib", "gpu_compute_pct")},
+        "servers": servers,
+        "presets": [{k: p.get(k) for k in ("id", "name", "is_active", "service_state", "gpu_budget_mib", "context_size")} for p in snapshot.get("presets", []) if isinstance(p, dict)],
+        "recent_events": snapshot.get("recent_events", []),
+    }
+    return json.dumps(safe, indent=2, ensure_ascii=False)
+
+
 def main():
     if len(sys.argv) < 2:
-        print("Usage: ai-ctl.py [stop <target> | stop-all | start <engine> | add-preset <id> <name> <pattern> <cmd> | remove-preset <id> | copy <text>]")
+        print("Usage: ai-ctl.py [stop <target> | stop-all | start <engine> [--force] | add-preset <id> <name> <pattern> <cmd> [gpu-budget-mib] [context-size] | remove-preset <id> | copy <text> | copy-diagnostics]")
         sys.exit(1)
 
     cmd = sys.argv[1].lower()
@@ -613,13 +740,21 @@ def main():
     elif cmd in ("stop-all", "free-all", "kill-all", "release-all"):
         ok = stop_all()
     elif cmd == "start" and len(sys.argv) >= 3:
-        ok = start_engine(sys.argv[2])
+        ok = start_engine(sys.argv[2], force="--force" in sys.argv[3:])
     elif cmd == "add-preset" and len(sys.argv) >= 6:
-        ok = add_preset(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+        ok = add_preset(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], *(sys.argv[6:8]))
     elif cmd == "remove-preset" and len(sys.argv) >= 3:
         ok = remove_preset(sys.argv[2])
     elif cmd == "copy" and len(sys.argv) >= 3:
         ok = copy_to_clipboard(sys.argv[2])
+    elif cmd == "copy-diagnostics":
+        try:
+            ok = copy_to_clipboard(build_diagnostics())
+            if ok:
+                record_event("diagnostics", "Copied diagnostics snapshot")
+        except Exception as exc:
+            print(f"Could not build diagnostics: {exc}")
+            ok = False
     else:
         print(f"Unknown command or missing arguments: {cmd}")
         sys.exit(1)

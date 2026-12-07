@@ -47,7 +47,9 @@ AI Sentinel runs a non-blocking asynchronous concurrent sampler that continuousl
 
 ### 🛑 One-Click Lifecycle Management & Systemd Integration
 - **Granular Server Stop & Model Unload**: Terminate individual runaway backends or unload specific Ollama/router models directly from their dedicated card with instant `Stopping...` visual feedback.
-- **Systemd Unit Awareness**: Detects if an AI server is supervised by `systemd` (e.g. `llama-server.service`, `ollama.service`). Stopping a service unit cleanly issues `systemctl --user stop`, preventing systemd from auto-respawning it behind your back.
+- **Systemd Unit Awareness**: Detects if an AI server is supervised by `systemd` (e.g. `llama-server.service`, `ollama.service`) and stops it through the matching user or system manager, preventing systemd from auto-respawning it behind your back.
+- **Service Scope & Readiness**: Distinguishes user and system units, reports systemd state, and probes local health/model endpoints with short timeouts. Idle Ollama is shown as an online server and can be stopped from its server card.
+- **Service-aware Stop All**: Checks both user and system units before terminating eligible standalone processes; permission failures are surfaced instead of being silently reported as success.
 - **Graceful SIGINT Termination**: Sends clean shutdown signals before falling back to forceful kills, eliminating model unload core dumps.
 
 ### 🚨 Instant Panic "Release All VRAM"
@@ -57,6 +59,8 @@ Need to quickly launch a demanding game, render a video timeline in FilmCraft / 
 - Pre-configured responsive launcher grid for **Llama Server**, **DeepSeek**, **Ollama**, **Strata**, **VoiceStudio**, and **vLLM**.
 - **Live Active Preset Badges**: Presets dynamically display green `● ACTIVE` indicators when their engines are running.
 - **In-Panel Preset Creator**: Use the inline `+ Add Preset` builder to save custom launcher commands directly from the UI.
+- **GPU and Context Targets**: Store an optional GPU memory budget and context size with each custom profile. Sentinel warns before launching a profile whose budget exceeds reported free VRAM; a second click confirms the override.
+- **Recent Activity & Diagnostics**: Keeps a bounded local history of service actions and health changes. Copy Diagnostics exports GPU, server health, profile state, and recent events without command lines or model paths.
 - **1-Click API Copy**: Copy OpenAI-compatible endpoint URLs (`http://localhost:<port>/v1`) directly to your clipboard.
 
 ### 🎨 Native Omarchy & Quickshell Integration
@@ -208,11 +212,15 @@ Example configuration:
       "id": "qwen-local",
       "name": "Qwen 9B",
       "pattern": "llama-server",
-      "cmd": "~/.local/bin/llama-server.sh"
+      "cmd": "~/.local/bin/llama-server.sh",
+      "gpu_budget_mib": 8192,
+      "context_size": 8192
     }
   ]
 }
 ```
+
+The optional `gpu_budget_mib` and `context_size` fields can also be set in the in-panel preset form. Event and health transition history is stored in `~/.config/omarchy-ai-sentinel/events.json` and is limited to the latest 100 entries.
 
 Optional bar widget setting in `~/.config/omarchy/shell.json` (`bar` layout entry):
 - `"showVramInBar": true` — displays live AI/GPU VRAM usage next to the bar icon.

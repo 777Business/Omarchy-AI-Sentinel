@@ -77,6 +77,20 @@ class TestAISampler(unittest.TestCase):
         self.assertEqual(pids, {101, 102})
         self.assertEqual(sum(s["vram_mib"] for s in servers), 7200)
 
+    def test_idle_ollama_daemon_is_visible_and_manageable(self):
+        servers = ai_sampler.scan_ai_processes(
+            {},
+            {},
+            {100: {"pid": 100, "ppid": 1, "cpu": 0.1, "mem": 0.1, "rss_mib": 32, "uptime": "01:00", "user": "ollama", "comm": "ollama", "args": "ollama serve"}},
+            [],
+            None,
+            {"models": []},
+        )
+        self.assertEqual(len(servers), 1)
+        self.assertEqual(servers[0]["target_id"], "ollama-daemon")
+        self.assertEqual(servers[0]["port"], 11434)
+        self.assertEqual(servers[0]["service_unit"], "ollama.service")
+
     def test_custom_presets_supports_list_and_dict(self):
         with tempfile.TemporaryDirectory() as tmp:
             pfile = os.path.join(tmp, "custom_presets.json")
@@ -104,6 +118,14 @@ class TestAISampler(unittest.TestCase):
         self.assertEqual(servers[0]["pid"], 200)
         self.assertEqual(servers[0]["vram_mib"], 6000)
         self.assertEqual(servers[0]["port"], 8000)
+
+    def test_none_pattern_and_service_unit_do_not_crash(self):
+        all_procs = {
+            300: {"pid": 300, "ppid": 1, "cpu": 1.0, "mem": 1.0, "rss_mib": 200, "uptime": "01:00", "user": "user", "comm": "llama-server", "args": "llama-server --port 8080"},
+        }
+        servers = ai_sampler.scan_ai_processes({}, {300: [8080]}, all_procs, [{"id": "custom1", "name": "Custom 1", "pattern": None}], None, None)
+        self.assertEqual(len(servers), 1)
+        self.assertIsNone(servers[0].get("service_unit"))
 
 
 class TestAICtl(unittest.TestCase):
